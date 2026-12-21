@@ -280,13 +280,50 @@ def strike_back(engine: SimulationEngine, animal: Animal, hunter: Villager) -> N
 # ----------------------------------------------------------------------
 
 
+def _built_tiles(engine: SimulationEngine) -> set[tuple[int, int]]:
+    """Edificios y la obra en marcha."""
+    tiles = set(building_tiles(engine.state.world_map))
+    site = engine.state.politics.active_construction
+    if site is not None and not site.completed:
+        tiles |= {
+            (x, y)
+            for x in range(site.x, site.x + site.width)
+            for y in range(site.y, site.y + site.height)
+        }
+    return tiles
+
+
+def off_limits(engine: SimulationEngine) -> set[tuple[int, int]]:
+    """Lo construido y una casilla alrededor: un oso ocupa más que la suya."""
+    return {
+        (x + dx, y + dy)
+        for x, y in _built_tiles(engine) for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+    }
+
+
 def _free(engine: SimulationEngine) -> set[tuple[int, int]]:
-    """Casillas vetadas a un animal: edificios, vecinos y otros animales."""
-    return (
-        set(building_tiles(engine.state.world_map))
-        | engine._occupied_tiles()
-        | animal_tiles(engine)
-    )
+    """Casillas vetadas a un animal: lo construido, vecinos y otros animales."""
+    return off_limits(engine) | engine._occupied_tiles() | animal_tiles(engine)
+
+
+def _leave_building(engine: SimulationEngine, animal: Animal) -> bool:
+    """Si le han puesto una obra encima o al lado, lo primero es apartarse."""
+    here, near = animal.position, off_limits(engine)
+    if (here.x, here.y) not in near:
+        return False
+    world = engine.state.world_map
+    taken = engine._occupied_tiles() | animal_tiles(engine)
+    seen, frontier = {(here.x, here.y)}, [((here.x, here.y), None)]
+    for (x, y), first in frontier:
+        if (x, y) not in near:
+            if first is not None and first not in taken:
+                animal.position = Position(x=first[0], y=first[1])
+            return True
+        for step in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if step not in seen and is_walkable(world, *step):
+                seen.add(step)
+                frontier.append((step, first or step))
+    return False
 
 
 def _neighbours(
@@ -309,7 +346,10 @@ def _approach(engine: SimulationEngine, animal: Animal, goal: Position) -> None:
         return
     # Solo se busca ruta cuando el paso directo choca, y no en cada tick
     if engine.state.clock.tick % 4 == 0:
-        path = find_path(engine.state.world_map, animal.position, goal, max_expansions=300)
+        path = find_path(
+            engine.state.world_map, animal.position, goal, max_expansions=600,
+            blocked=blocked - {(goal.x, goal.y)},
+        )
         if path and (path[0].x, path[0].y) not in blocked:
             animal.position = path[0]
 
@@ -353,10 +393,10 @@ def border_tiles(engine: SimulationEngine) -> list[Position]:
     plaza = get_zone_by_id(world, "plaza-central")
     if plaza is None:
         return []
-    buildings = building_tiles(world)
+    closed = off_limits(engine)
     return [
         p for x, y in sorted(_reachable(world, (plaza.x, plaza.y)))
-        if (x, y) not in buildings and _at_town_edge(engine, p := Position(x=x, y=y))
+        if (x, y) not in closed and _at_town_edge(engine, p := Position(x=x, y=y))
     ]
 
 
@@ -473,6 +513,8 @@ def _calm(animal: Animal) -> None:
 
 
 def _advance_one(engine: SimulationEngine, animal: Animal) -> None:
+    if _leave_building(engine, animal):
+        return
     tick = engine.state.clock.tick
     hunters = _hunters_of(engine, animal)
     temper = SPECIES[animal.species].temper

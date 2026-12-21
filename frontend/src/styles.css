@@ -393,6 +393,9 @@ button, select { -webkit-tap-highlight-color: transparent; }
   color: var(--accent-amber);
   pointer-events: none;
 }
+.paused-flag.waiting { width: max-content; max-width: min(400px, calc(100% - 24px)); padding: 10px 16px; text-align: center; }
+.paused-flag.waiting strong { display: block; font-size: 15px; }
+.paused-flag.waiting span { color: var(--text-secondary); font-size: 13px; font-weight: 600; }
 .banner-world, .banner-warning {
   position: absolute;
   top: var(--inset);
@@ -428,6 +431,7 @@ button, select { -webkit-tap-highlight-color: transparent; }
   .weather { font-size: 11px; }
   .phase { width: 31px; height: 31px; }
   .paused-flag { bottom: calc(var(--inset) + 60px); }
+  .paused-flag.waiting { top: calc(var(--inset) + 68px); bottom: auto; }
   .phase svg { width: 21px; }
   .zoom-controls { bottom: calc(var(--inset) + 58px); }
   .playback { left: var(--inset); transform: none; }

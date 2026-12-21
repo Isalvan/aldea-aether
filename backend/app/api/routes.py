@@ -94,6 +94,7 @@ async def get_health(request: Request) -> dict[str, Any]:
         "tick": state.clock.tick,
         "day": state.clock.day,
         "paused": state.clock.paused,
+        "waiting_for_ai": state.clock.waiting_for_ai,
         "speed": state.clock.speed,
         "population": len(state.villagers),
         "connected_clients": runtime.ws_manager.connection_count,

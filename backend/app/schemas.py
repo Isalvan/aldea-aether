@@ -686,6 +686,8 @@ class WorldClock(BaseModel):
     time_str: str = "07:00"
     day_phase: DayPhase = "morning"
     paused: bool = False
+    # La pausa es por falta de modelo y acabará sola cuando vuelva
+    waiting_for_ai: bool = False
     speed: float = Field(default=1.0, ge=0.25, le=8.0)
 
 

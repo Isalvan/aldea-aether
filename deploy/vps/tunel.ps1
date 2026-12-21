@@ -1,5 +1,5 @@
 ﻿# Presta la IA de este PC a la aldea del VPS mientras la ventana siga abierta.
-# Uso: .\tunel.ps1 usuario@servidor      Para jugar, ciérrala: la aldea sigue con reglas.
+# Uso: .\tunel.ps1 usuario@servidor      Para jugar, ciérrala: la aldea se pausa hasta que vuelvas.
 param(
     [Parameter(Mandatory)][string]$Destino,
     [string]$Socket = '/home/aether/aldea/run/ollama.sock',
