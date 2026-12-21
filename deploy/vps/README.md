@@ -21,7 +21,7 @@ El mundo vive en el VPS y no se apaga. Tu PC solo presta la IA: abre él la cone
    chmod 600 ~/aldea/aldea.env
    ```
 
-3. Desde el repositorio, publica con `deploy/vps/publicar.sh usuario@servidor`.
+3. Desde el repositorio, publica con `deploy/vps/publicar.sh usuario@servidor` (en WSL, `SSH=ssh.exe` delante usa las claves de Windows).
 4. Añade [aldea.caddy](aldea.caddy) al Caddyfile, valídalo y recarga Caddy.
 
 ## Prestar la IA

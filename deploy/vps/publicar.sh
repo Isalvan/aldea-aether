@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Publica el último commit en el VPS. Uso: deploy/vps/publicar.sh usuario@servidor
+# En WSL, SSH=ssh.exe usa las claves de Windows.
 set -euo pipefail
 DEST="${1:?Uso: publicar.sh usuario@servidor}"
+SSH="${SSH:-ssh}"
 cd "$(dirname "$0")/../.."
 [ -z "$(git status --porcelain)" ] || { echo "Hay cambios sin commit: se publicaría otra cosa."; exit 1; }
 TMP="$(mktemp -d)"
@@ -10,9 +12,9 @@ trap 'rm -rf "$TMP"' EXIT
 (cd frontend && VITE_SPECTATOR=1 npx vite build --outDir "$TMP/web" --emptyOutDir)
 git archive --format=tar.gz -o "$TMP/codigo.tgz" HEAD backend deploy
 tar -czf "$TMP/web.tgz" -C "$TMP/web" .
-scp -q "$TMP/codigo.tgz" "$TMP/web.tgz" "$DEST:/tmp/"
+for f in codigo web; do "$SSH" "$DEST" "cat > /tmp/$f.tgz" < "$TMP/$f.tgz"; done
 
-ssh "$DEST" bash -s <<'REMOTO'
+"$SSH" "$DEST" bash -s <<'REMOTO'
 set -euo pipefail
 umask 022
 CASA="$HOME/aldea"
