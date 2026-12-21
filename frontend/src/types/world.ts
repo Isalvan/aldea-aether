@@ -631,6 +631,29 @@ export interface ControlCommand {
   inference_mode?: InferenceMode | null;
 }
 
+/** Delta de `tick_update`: solo `clock` y `new_events` van siempre. */
+export interface TickUpdatePayload
+  extends Partial<
+    Pick<
+      WorldState,
+      | 'environment'
+      | 'politics'
+      | 'society'
+      | 'market_prices'
+      | 'global_resources'
+      | 'animals'
+      | 'inference_metrics'
+      | 'world_map'
+    >
+  > {
+  clock: WorldClock;
+  new_events: WorldEvent[];
+  /** Parciales con lo que cambió; la lista completa si `villagers_full`. */
+  villagers?: (Pick<Villager, 'id'> & Partial<Villager>)[];
+  villagers_full?: boolean;
+  resource_nodes?: ResourceNode[];
+}
+
 export interface WSMessage {
   type: WSMessageType;
   payload: Record<string, unknown>;

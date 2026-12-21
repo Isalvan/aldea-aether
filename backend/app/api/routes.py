@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
 from secrets import compare_digest
 from typing import Any, Literal
 
@@ -11,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from app.api.guide_routes import router as guide_router
 from app.api.runtime import AppRuntime
+from app.api.ws import Client
 from app.schemas import (
     AdminInterventionRequest,
     CreateSaveRequest,
@@ -22,6 +26,9 @@ from app.schemas import (
     WorldEvent,
     WorldState,
 )
+
+logger = logging.getLogger(__name__)
+
 
 async def require_admin(
     request: Request,
@@ -145,6 +152,7 @@ async def get_events(
 @router.get("/api/metrics")
 async def get_metrics(request: Request) -> dict[str, Any]:
     runtime = _get_runtime(request)
+    runtime.mark_stale("inference_metrics")
     return runtime.inference.get_detailed_metrics()
 
 
@@ -238,43 +246,51 @@ async def post_admin_intervention(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+async def _read_commands(websocket: WebSocket, runtime: AppRuntime, client: Client) -> None:
+    """Atiende lo poco que puede pedir un espectador; lo que no se entiende se ignora."""
+    while True:
+        frame = await websocket.receive()
+        if frame["type"] == "websocket.disconnect":
+            return
+        try:
+            message = json.loads(frame.get("text") or "")
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(message, dict):
+            continue
+
+        msg_type = message.get("type")
+        if msg_type == "ping":
+            runtime.ws_manager.reply(
+                client, WSMessage(type="control_ack", payload={"action": "pong"})
+            )
+        elif msg_type == "request_snapshot":
+            runtime.ws_manager.request_snapshot(client)
+        elif msg_type == "control":
+            runtime.ws_manager.reply(
+                client,
+                WSMessage(type="error", payload={"detail": "Usa POST /api/control con autorización."}),
+            )
+
+
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     runtime: AppRuntime = websocket.app.state.runtime
-    await runtime.ws_manager.connect(websocket)
+    client = await runtime.ws_manager.connect(websocket)
+    if client is None:
+        return
+    reader = asyncio.create_task(
+        _read_commands(websocket, runtime, client), name="aldea-ws-lector"
+    )
     try:
-        snapshot = runtime.build_world_snapshot()
-        await runtime.ws_manager.send_message(
-            websocket,
-            WSMessage(type="world_snapshot", payload=snapshot.model_dump()),
-        )
-
-        while True:
-            raw = await websocket.receive_json()
-            if not isinstance(raw, dict):
-                continue
-
-            msg_type = raw.get("type")
-            if msg_type == "ping":
-                await runtime.ws_manager.send_message(
-                    websocket,
-                    WSMessage(type="control_ack", payload={"action": "pong"}),
-                )
-            elif msg_type == "request_snapshot":
-                snap = runtime.build_world_snapshot()
-                await runtime.ws_manager.send_message(
-                    websocket,
-                    WSMessage(type="world_snapshot", payload=snap.model_dump()),
-                )
-            elif msg_type == "control":
-                await runtime.ws_manager.send_message(
-                    websocket,
-                    WSMessage(type="error", payload={"detail": "Usa POST /api/control con autorización."}),
-                )
-    except WebSocketDisconnect:
-        await runtime.ws_manager.disconnect(websocket)
-    except Exception:
-        await runtime.ws_manager.disconnect(websocket)
+        # Si el emisor abandona a un cliente atascado, tampoco se le sigue leyendo
+        await asyncio.wait({reader, client.sender}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        reader.cancel()
+        await runtime.ws_manager.disconnect(client)
+        await asyncio.wait({reader})
+        if not reader.cancelled() and (error := reader.exception()):
+            logger.info("Lectura WebSocket interrumpida", exc_info=error)
 
 
 admin.include_router(guide_router)

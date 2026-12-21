@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     admin_token: SecretStr | None = None
     host: str = "127.0.0.1"
     port: int = 8000
+    # Navegadores mirando a la vez; 0 = sin límite
+    max_spectators: int = Field(default=0, ge=0)
     cors_origins: list[str] = Field(
         default_factory=lambda: [
             "http://localhost:5173",
