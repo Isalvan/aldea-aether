@@ -4,32 +4,28 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import ValidationError
 
-from app.schemas import DecisionRequestContext, LLMDecision
+from app.schemas import (
+    ActionType,
+    CivicQuestion,
+    DecisionRequestContext,
+    LLMDecision,
+    NormRule,
+    PlanStep,
+    SkillType,
+    StepKind,
+)
+from app.simulation.planning import REFLECTION_TRAITS
 
 DECISION_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "action": {
             "type": "string",
-            "enum": [
-                "walk",
-                "eat",
-                "sleep",
-                "work",
-                "gather",
-                "talk",
-                "trade",
-                "wait",
-                "build",
-                "run_for_mayor",
-                "vote",
-                "propose_law",
-                "decree",
-            ],
+            "enum": list(get_args(ActionType)),
         },
         "target_id": {"type": ["string", "null"]},
         "speech": {"type": ["string", "null"]},
@@ -42,22 +38,131 @@ DECISION_JSON_SCHEMA: dict[str, Any] = {
         "building_type": {"type": ["string", "null"]},
         "law_title": {"type": ["string", "null"]},
         "law_kind": {"type": ["string", "null"]},
+        "resource": {"type": ["string", "null"]},
+        "amount": {"type": "integer"},
+        "coins": {"type": "integer"},
+        "due_days": {"type": "integer"},
+        "skill": {"type": ["string", "null"]},
+        "group_name": {"type": ["string", "null"]},
+        "group_kind": {"type": ["string", "null"]},
+        "refuse_what": {"type": ["string", "null"]},
+        "norm": {"type": ["object", "null"]},
+        "support": {"type": "boolean"},
+        "attempt": {"type": ["string", "null"]},
+        "steps": {"type": "array", "items": {"type": "object"}},
     },
     "required": ["action", "intention"],
 }
 
+_STEP_HELP = (
+    '{"kind","target_id","resource","amount"} con kind: go|gather|craft|build|talk|give|ask|promise|'
+    "take|teach|follow|refuse|found_group|join_group|leave_group|propose_norm|run_for_mayor|"
+    "attack|hunt|heal|court|break_up|fell_tree|demolish"
+)
+_NORM_HELP = (
+    'norm={"trigger": steal|break_promise|refuse_help|refuse_work|carry_weapons|help|assault|vandalism, '
+    '"effect": fine|compensate|shame|expel|reward, "amount": monedas}'
+)
+
 SYSTEM_PROMPT = (
     "Eres un habitante de Aldea Aether. Responde SOLO con un JSON válido.\n"
-    'Claves: "action" (walk|eat|sleep|work|gather|talk|trade|wait|build|run_for_mayor|vote|propose_law|decree), '
+    'Claves: "action" (una de las ACCIONES DISPONIBLES), '
     '"target_id" (ID exacto o null), "speech" (frase breve en español si talk/trade/política, si no null), '
     '"intention" (frase <=120 chars en español).\n'
     'Opcionales según acción: trade ("trade_give_resource","trade_give_amount","trade_receive_resource",'
     '"trade_receive_amount","trade_coins"); build ("building_type": tavern|granary|town_hall|watchtower|house|work_zone); '
     'propose_law/decree ("law_title","law_kind": tax|rationing|construction|regime_change|welfare|security|custom).\n'
+    'give/ask/promise/take ("resource","amount","coins"; ask y promise admiten "due_days" para devolver o cumplir); '
+    'teach o pedir clases ("skill": gathering|crafting|baking|healing|smithing); '
+    'ask para invitar a tu grupo ("group_name"); found_group ("group_name","group_kind": guild|family|faction|business); '
+    'refuse (rechaza una petición, o "refuse_what": work|tax|trade); vote ("support": true|false); '
+    f'propose_law con efectos reales: {_NORM_HELP}.\n'
+    "attack (pegarte), hunt (target_id de un animal), heal (gasta un remedio), "
+    "court (pedir pareja), break_up.\n"
+    "fell_tree (talar un árbol de la linde, sin target_id), demolish (target_id de un edificio "
+    "hecho por vecinos). propose_law/decree con law_kind construction y ese target_id pide derribarlo.\n"
+    'Si quieres algo que no está en la lista usa action="invent": "attempt" (qué intentas) y "steps", '
+    f"de 1 a 4 pasos {_STEP_HELP}. El mundo decide si sale bien.\n"
     "Tienes libertad política total: puedes postularte a alcalde, votar, proponer leyes, decretar impuestos u obras, "
     "abolir elecciones/declarar dictadura o rebelarte para restaurar la democracia. "
-    "Alterna tareas y charlas (1:1 o grupales en la plaza) sin aglomerarte. Usa solo IDs listados."
+    "Alterna tareas y charlas (1:1 o grupales en la plaza) sin aglomerarte. Usa solo IDs listados.\n"
+    "En speech e intention escribe siempre en español: food=comida, wood=madera, stone=piedra, herbs=hierbas, "
+    "craft=artesanía, bread=pan, remedy=remedio, tools=herramientas, weapons=armas."
 )
+
+CIVIC_SYSTEM_PROMPT = (
+    "Eres un habitante de Aldea Aether y decides con tu propio criterio, según tu carácter "
+    "y lo que sabes. Todas las opciones son válidas: no hay una respuesta esperada.\n"
+    'Responde SOLO con JSON: {"motivo": una sola frase de menos de 20 palabras, en español y '
+    'en primera persona, sobre qué ganas y qué pierdes tú, "opcion": un código de la lista}.'
+)
+
+
+# Nombres sin carga: «a_favor» empujaba al modelo a agradar y «cambiar», a quedarse quieto
+_CIVIC_CODES = {"a_favor": "aldea_con", "en_contra": "aldea_sin", "abstencion": "no_votar"}
+_CIVIC_WORDS = {
+    "aldea_con": "la aldea con esa norma", "aldea_sin": "la aldea sin esa norma", "no_votar": "no votar",
+}
+CIVIC_VOTE_PROMPT = (
+    "Eres un habitante de Aldea Aether y votas pensando en tu propia vida, tu carácter y lo que "
+    "has vivido. Cualquier voto vale y no hace falta agradar a nadie.\n"
+    'Responde SOLO con JSON: {"ventaja": lo mejor que tendría para ti, "inconveniente": lo peor '
+    'que tendría para ti, "opcion": un código de la lista, "motivo": por qué eliges eso}. '
+    "Frases en primera persona, en español y de menos de 15 palabras."
+)
+
+
+def civic_schema(question: CivicQuestion) -> dict[str, Any]:
+    if question.kind == "proposal":
+        text = {"type": "string", "maxLength": 120}
+        return {
+            "type": "object",
+            "properties": {
+                "ventaja": text,
+                "inconveniente": text,
+                "opcion": {"type": "string", "enum": [_CIVIC_CODES[o.id] for o in question.options]},
+                "motivo": text,
+            },
+            "required": ["ventaja", "inconveniente", "opcion", "motivo"],
+        }
+    return {
+        "type": "object",
+        "properties": {
+            # El motivo va primero para que elija después de pensarlo
+            "motivo": {"type": "string", "maxLength": 200},
+            "opcion": {"type": "string", "enum": [o.id for o in question.options]},
+        },
+        "required": ["motivo", "opcion"],
+    }
+
+
+def build_civic_messages(question: CivicQuestion) -> list[dict[str, str]]:
+    vote = question.kind == "proposal"
+    options = "; ".join(
+        f"{_CIVIC_CODES[o.id] if vote else o.id} = {o.label}" for o in question.options
+    )
+    return [
+        {"role": "system", "content": CIVIC_VOTE_PROMPT if vote else CIVIC_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n".join([*question.facts, question.question, f"Opciones: {options}."])},
+    ]
+
+
+def parse_civic_response(raw_text: str, question: CivicQuestion) -> dict[str, str]:
+    try:
+        data = json.loads(_extract_json_object(raw_text))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Respuesta cívica no es JSON válido: {exc}") from exc
+    choice = str(data.get("opcion") or "") if isinstance(data, dict) else ""
+    if question.kind == "proposal":
+        choice = next((k for k, code in _CIVIC_CODES.items() if code == choice), choice)
+    if choice not in {o.id for o in question.options}:
+        raise ValueError(f"Opción fuera de la lista: {choice!r}")
+    reason = str(data.get("motivo") or "").strip()
+    # A veces cita el código de la opción: el espectador debe leer una frase normal
+    for code, text in _CIVIC_WORDS.items():
+        reason = reason.replace(code, text)
+    return {"opcion": choice, "motivo": reason[:200]}
+
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -66,6 +171,37 @@ _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORE
 def _fmt_inventory(inv: dict[str, Any]) -> str:
     items = [f"{k}:{v}" for k, v in inv.items() if isinstance(v, (int, float)) and v > 0]
     return ", ".join(items) if items else "vacío"
+
+
+def _fmt_social(social: dict[str, Any]) -> str:
+    """Metas, opiniones, compromisos y normas, solo si existen."""
+    parts: list[str] = []
+    if social.get("improvising"):
+        parts.append(f"idea en marcha={social['improvising']}")
+    if social.get("goal"):
+        parts.append(f"meta={social['goal']}")
+    if social.get("opinions"):
+        parts.append("opinas: " + " | ".join(o["text"][:110] for o in social["opinions"][-3:]))
+    if social.get("requests"):
+        parts.append(
+            "PENDIENTE DE RESPONDER: "
+            + " | ".join(f"{r['text']} ({r['from_id']})" for r in social["requests"])
+        )
+    if social.get("promises"):
+        parts.append("; ".join(social["promises"]))
+    if social.get("groups"):
+        parts.append(
+            "grupos: "
+            + ", ".join(
+                f"{g['name']}[{g['id']}]{' (eres miembro)' if g['member'] else ''}"
+                for g in social["groups"]
+            )
+        )
+    if social.get("board"):
+        parts.append("TABLÓN (no propongas lo que ya está; vótalo). " + " ".join(social["board"]))
+    if social.get("skills"):
+        parts.append("sabes " + ", ".join(social["skills"]))
+    return ". ".join(parts)
 
 
 def build_decision_prompt(context: DecisionRequestContext) -> str:
@@ -103,6 +239,10 @@ def build_decision_prompt(context: DecisionRequestContext) -> str:
             ctype = v.get("conversation_type")
             csize = v.get("conversation_size") or 2
             conv_tag = f",grupo({csize})" if ctype == "group" else ",en 1:1"
+        if v.get("recovering"):
+            conv_tag += ",recuperándose"
+        elif v.get("health", 100) < 95:
+            conv_tag += f",herido vida={v['health']}"
         return (
             f"{v.get('id')}({v.get('name')},d={v.get('distance')},"
             f"inv={_fmt_inventory(v.get('inventory') or {})}{conv_tag})"
@@ -121,6 +261,15 @@ def build_decision_prompt(context: DecisionRequestContext) -> str:
         )
         or "ninguno"
     )
+
+    animals = sorted(surr.get("animals") or [], key=lambda item: item["distance"])[:4]
+    animals_str = "; ".join(
+        f"{a['id']}({a['name']},d={a['distance']}{',peligroso' if a['dangerous'] else ''})"
+        for a in animals
+    )
+    if animals_str:
+        animals_str = f" Animales: {animals_str}."
+    partner = status.get("partner_id")
 
     zones = surr.get("zones") or []
     zones_str = (
@@ -185,9 +334,6 @@ def build_decision_prompt(context: DecisionRequestContext) -> str:
             pol_parts.append(
                 f"obra={c.name}(madera {c.wood_have}/{c.wood_needed},piedra {c.stone_have}/{c.stone_needed})"
             )
-        open_props = [p.title for p in pol.proposals if p.status == "open"][-2:]
-        if open_props:
-            pol_parts.append(f"propuestas={';'.join(open_props)}")
         pol_str = " Política: " + ", ".join(pol_parts) + "."
 
     conv = getattr(context, "active_conversation", None)
@@ -222,17 +368,23 @@ def build_decision_prompt(context: DecisionRequestContext) -> str:
         f"1. IDENTIDAD: {name} ({role}). Rasgos: {traits}. Historia: {backstory} Objetivos: {goals}.",
         (
             f"2. SITUACIÓN ACTUAL: pos=({pos.get('x', 0)},{pos.get('y', 0)}), casa={home_id}, "
+            f"vida={status.get('health', 100)}, "
+            + (f"pareja={partner}, " if partner else "")
+            +
             f"hambre={round(float(needs.get('hunger', 0)))}, "
             f"energía={round(float(needs.get('energy', 0)))}, "
             f"social={round(float(needs.get('social', 0)))}, "
             f"ánimo={mood_label}({mood}), monedas={coins}. "
             f"Inventario: {_fmt_inventory(inv)}. Actividad: {activity}."
         ),
-        f"3. ENTORNO PERCIBIDO:{env_str}{pol_str} Vecinos: {nearby_v_str}. Recursos: {nodes_str}. Zonas: {zones_str}.{conv_str}",
+        f"3. ENTORNO PERCIBIDO:{env_str}{pol_str} Vecinos: {nearby_v_str}. Recursos: {nodes_str}. Zonas: {zones_str}.{animals_str}{conv_str}",
         f"4. RECUERDOS RELEVANTES Y RELACIONES: {memories_str}. Relaciones: {rels_str}.",
         f"5. ACCIONES DISPONIBLES: {actions_str}.",
         "Devuelve solo el JSON.",
     ]
+    social = _fmt_social(context.autonomy)
+    if social:
+        lines.insert(-2, f"TU VIDA: {social}")
     return "\n".join(lines)
 
 
@@ -255,6 +407,78 @@ def _extract_json_object(raw_text: str) -> str:
     if start != -1 and end != -1 and end >= start:
         return cleaned[start : end + 1]
     return cleaned
+
+
+_RESOURCE_ALIASES = {
+    "comida": "food", "fruta": "food", "madera": "wood", "piedra": "stone",
+    "hierbas": "herbs", "artesanía": "craft", "artesania": "craft", "pan": "bread",
+    "remedio": "remedy", "herramientas": "tools", "armas": "weapons",
+}
+_CHOICES: dict[str, tuple[str, ...]] = {
+    "resource": ("food", "wood", "stone", "herbs", "craft", "bread", "remedy", "tools", "weapons"),
+    "skill": get_args(SkillType),
+    "group_kind": ("guild", "family", "faction", "business"),
+    "refuse_what": ("work", "tax", "trade"),
+}
+_LIMITS = {"amount": 20, "coins": 50, "due_days": 7}
+
+
+def _normalize_params(data: dict[str, Any]) -> None:
+    """Acota los parámetros sociales; lo que no se entiende se descarta sin adivinar."""
+    for key, allowed in _CHOICES.items():
+        value = data.get(key)
+        if value is None:
+            continue
+        value = str(value).strip().lower()
+        if key == "resource":
+            value = _RESOURCE_ALIASES.get(value, value)
+        data[key] = value if value in allowed else None
+    for key, top in _LIMITS.items():
+        try:
+            data[key] = max(0, min(top, int(data.get(key) or 0)))
+        except (TypeError, ValueError, OverflowError):
+            data[key] = 0
+    if data.get("group_name") is not None:
+        data["group_name"] = str(data["group_name"]).strip()[:50] or None
+
+
+def _parse_norm(raw: Any) -> NormRule | None:
+    if not isinstance(raw, dict):
+        return None
+    raw = {k: raw[k] for k in ("trigger", "effect", "amount", "scope_group_id") if raw.get(k) is not None}
+    try:
+        return NormRule.model_validate(raw)
+    except ValidationError:
+        return None
+
+
+def parse_steps(raw: Any) -> list[PlanStep]:
+    """Extrae los pasos reconocibles. El estado interno nunca lo fija el modelo."""
+    steps: list[PlanStep] = []
+    for item in raw[:6] if isinstance(raw, list) else []:
+        if not isinstance(item, dict) or item.get("kind") not in get_args(StepKind):
+            continue
+        _normalize_params(item)
+        fields = {
+            key: item.get(key)
+            for key in ("kind", *_CHOICES, *_LIMITS, "group_name")
+        }
+        building = item.get("building_type")
+        target = item.get("target_id")
+        try:
+            steps.append(
+                PlanStep(
+                    id=f"step-{len(steps)}",
+                    **fields,
+                    norm=_parse_norm(item.get("norm")),
+                    target_id=str(target) if target else None,
+                    building_type=building or None,
+                    description=str(item.get("description") or "")[:140],
+                )
+            )
+        except ValidationError:
+            continue
+    return steps
 
 
 def parse_llm_decision(raw_text: str) -> LLMDecision:
@@ -287,6 +511,13 @@ def parse_llm_decision(raw_text: str) -> LLMDecision:
     if data.get("intention") is None:
         data["intention"] = ""
 
+    _normalize_params(data)
+    data["norm"] = _parse_norm(data.get("norm"))
+    data["steps"] = parse_steps(data.get("steps"))
+    data["support"] = data.get("support") is not False
+    if data.get("attempt") is not None:
+        data["attempt"] = str(data["attempt"])[:240]
+
     # Si target_position llega como [x, y], convertirlo a dict
     tpos = data.get("target_position")
     if isinstance(tpos, list) and len(tpos) == 2:
@@ -296,6 +527,87 @@ def parse_llm_decision(raw_text: str) -> LLMDecision:
         return LLMDecision.model_validate(data)
     except ValidationError as exc:
         raise ValueError(f"Decisión JSON no cumple el esquema LLMDecision: {exc}") from exc
+
+
+_TRAIT_HELP = "|".join(sorted(REFLECTION_TRAITS))
+
+REFLECTION_SYSTEM_PROMPT = (
+    "Eres un habitante de Aldea Aether y repasas tu vida en silencio. Piensa por ti mismo, según tu "
+    "carácter y lo que has vivido. Responde SOLO con un JSON válido en español:\n"
+    '{"reflection": "1 o 2 frases en primera persona", '
+    '"opinions": [{"target_id": "ID", "text": "qué piensas de esa persona y por qué", "stance": -100 a 100}], '
+    f'"trait": null o uno de {_TRAIT_HELP}, '
+    '"goal": "meta de varios días, en infinitivo", "reason": "por qué", '
+    f'"steps": de 2 a 5 pasos {_STEP_HELP}}}\n'
+    f"Extras de un paso: group_name y group_kind (found_group, o ask para invitar), skill (teach/ask), "
+    f"refuse_what: work|tax|trade, {_NORM_HELP}.\n"
+    "La meta puede ser cualquiera: un negocio, una amistad, una venganza, un cargo, una norma, una huelga. "
+    "Opina solo sobre lo que recuerdas. Usa únicamente IDs listados."
+)
+
+
+def build_reflection_messages(ctx: dict[str, Any]) -> list[dict[str, str]]:
+    """Construye el prompt de reflexión con los recuerdos privados de su dueño."""
+    neighbours = ", ".join(
+        f"{n['id']}={n['name']} ({n['role']}, afinidad {n['affinity']})" for n in ctx["neighbours"]
+    )
+    groups = ", ".join(
+        f"{g['name']}{' (miembro)' if g['member'] else ''}" for g in ctx["groups"]
+    )
+    lines = [
+        f"Día {ctx['day']}. Eres {ctx['name']} ({ctx['role']}). Carácter: {', '.join(ctx['traits'])}. {ctx['backstory']}",
+        f"Aspiras a: {'; '.join(ctx['aspirations'])}. Ánimo {ctx['mood_label']}, {ctx['coins']} monedas, llevas {_fmt_inventory(ctx['inventory'])}.",
+        f"Recuerdos: {' | '.join(ctx['memories']) or 'pocos'}.",
+        f"Opiniones previas: {' | '.join(ctx['opinions']) or 'ninguna'}.",
+        f"Vecinos: {neighbours}.",
+        f"Grupos: {groups or 'ninguno'}. Alcalde: {ctx['mayor'] or 'ninguno'}.",
+        f"Tablón (no propongas lo que ya está): {' '.join(ctx['board'])}",
+        f"Metas pasadas: {'; '.join(ctx['past_goals']) or 'ninguna'}. Meta provisional: {ctx['goal'] or 'ninguna'}.",
+        "Devuelve solo el JSON.",
+    ]
+    return [
+        {"role": "system", "content": REFLECTION_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n".join(lines)},
+    ]
+
+
+def parse_reflection_response(raw_text: str) -> dict[str, Any]:
+    """Valida la forma de la reflexión. El motor comprueba después IDs y viabilidad."""
+    try:
+        data = json.loads(_extract_json_object(raw_text))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Reflexión no es JSON válido: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("La reflexión debe ser un objeto JSON.")
+
+    opinions: list[dict[str, Any]] = []
+    raw_opinions = data.get("opinions")
+    for item in raw_opinions[:3] if isinstance(raw_opinions, list) else []:
+        if not isinstance(item, dict) or not item.get("text"):
+            continue
+        try:
+            stance = max(-100, min(100, int(item.get("stance") or 0)))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        opinions.append(
+            {
+                "target_id": str(item.get("target_id")),
+                "text": str(item["text"]).strip()[:220],
+                "stance": stance,
+            }
+        )
+    trait = str(data.get("trait") or "").strip().lower()
+    result = {
+        "reflection": str(data.get("reflection") or "").strip()[:400],
+        "opinions": opinions,
+        "trait": trait if trait in REFLECTION_TRAITS else None,
+        "goal": str(data.get("goal") or "").strip().rstrip(".")[:120],
+        "reason": str(data.get("reason") or "").strip()[:200],
+        "steps": parse_steps(data.get("steps")),
+    }
+    if not (result["reflection"] or opinions or result["goal"]):
+        raise ValueError("La reflexión llegó vacía.")
+    return result
 
 
 SUMMARY_SYSTEM_PROMPT = (
@@ -415,6 +727,7 @@ def build_interview_messages(interview_ctx: dict[str, Any]) -> list[dict[str, st
             ),
             f"Política de Aldea Aether: {pol_line}.",
             f"Relaciones: {rel_txt}.",
+            f"Tu vida: {_fmt_social(v.get('social') or {}) or 'sin planes concretos'}. {v.get('last_reflection') or ''}",
             f"Recuerdos recientes: {' | '.join(mems) or 'sin recuerdos relevantes'}.",
             f'Pregunta del visitante: "{question}"',
         ]
@@ -467,7 +780,9 @@ def build_fallback_interview_answer(interview_ctx: dict[str, Any]) -> str:
         if weather in ("rain", "storm")
         else "El día acompaña para trabajar"
     )
+    goal = (v.get("social") or {}).get("goal")
+    goal_note = f" Lo que me ronda la cabeza es esto: {str(goal).split(' (ahora')[0].lower()}." if goal else ""
     return (
         f"Soy {name}, {role} de Aldea Aether. Me siento {mood_label} mientras estoy {activity}, "
-        f"con {coins} monedas en el bolsillo. {weather_note}. {pol_note}"
+        f"con {coins} monedas en el bolsillo. {weather_note}. {pol_note}{goal_note}"
     )

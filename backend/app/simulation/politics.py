@@ -17,7 +17,7 @@ from app.schemas import (
     WorldEvent,
 )
 from app.simulation.world_map import find_buildable_plot
-from app.simulation import construction
+from app.simulation import construction, forestry, society
 from app.simulation.limits import _clamp
 
 if TYPE_CHECKING:
@@ -63,11 +63,16 @@ def complete_political_action(
             None,
         )
         if prop is not None:
-            if villager.id not in prop.votes_for:
-                prop.votes_for.append(villager.id)
-            desc = f"{villager.name} apoyó en el tablón la propuesta «{prop.title}» ({len(prop.votes_for)}/5)."
+            needed = society.votes_needed(engine, prop.norm)
+            if villager.id not in prop.votes_for and villager.id not in prop.votes_against:
+                (prop.votes_for if act.support else prop.votes_against).append(villager.id)
+            verb = "apoyó" if act.support else "rechazó"
+            desc = f"{villager.name} {verb} en el tablón la propuesta «{prop.title}» ({len(prop.votes_for)}/{needed})."
             villager.current_activity = "Votó en el tablón"
-            if len(prop.votes_for) >= 5:
+            if len(prop.votes_against) >= needed:
+                prop.status, prop.closed_day = "rejected", day
+                desc = f"La propuesta «{prop.title}» fue rechazada en el tablón."
+            elif len(prop.votes_for) >= needed:
                 prop.status = "passed"
                 law = Law(
                     id=f"law-{tick}-{uuid.uuid4().hex[:5]}",
@@ -76,10 +81,16 @@ def complete_political_action(
                     kind=prop.kind,
                     enacted_day=day,
                     enacted_by=prop.author_id,
+                    norm=prop.norm,
+                    demolish_id=prop.demolish_id,
                 )
                 pol.laws.append(law)
                 enact_law_effects(engine, law, villager)
                 desc = f"¡Propuesta aprobada en el tablón! Se promulga la ley «{law.title}»."
+                if law.norm is not None:
+                    desc += f" {law.description}"
+                    for v in engine.state.villagers:
+                        engine._add_memory(v.id, [v.id], 7, desc)
             engine.save()
             return engine._record_event("world", villager.id, prop.id, desc)
         return None
@@ -88,18 +99,33 @@ def complete_political_action(
         pol = engine.state.politics
         title = act.law_title or "Propuesta vecinal"
         kind: LawKind = act.law_kind or "custom"
+        description = (
+            society.describe_norm(act.norm)
+            if act.norm is not None
+            else act.speech or act.intention or title
+        )
+        if society.proposal_problem(engine, villager.id, title, act.norm)[0] is not None:
+            return None  # Alguien se adelantó mientras la escribía
+        old = society.law_on(engine, act.norm) if act.norm is not None else None
+        if old is not None:
+            description += f" Reforma: sustituye a la ley «{old.title}»."
         prop = Proposal(
             id=f"prop-{tick}-{uuid.uuid4().hex[:5]}",
             title=title,
-            description=act.speech or act.intention or title,
+            description=description,
             kind=kind,
+            norm=act.norm,
             author_id=villager.id,
             author_name=villager.name,
             created_day=day,
             votes_for=[villager.id],
+            demolish_id=act.target_id if kind == "construction" else None,
         )
         pol.proposals.append(prop)
         pol.proposals = pol.proposals[-15:]
+        for other in engine.state.villagers:
+            if act.norm is not None and other.id != villager.id:
+                other.next_decision_tick = min(other.next_decision_tick, tick + 2)
         desc = f"{villager.name} publicó en el tablón de la plaza la propuesta «{title}»."
         villager.current_activity = "Publicó una propuesta"
         for v in engine.state.villagers:
@@ -114,10 +140,16 @@ def complete_political_action(
         law = Law(
             id=f"law-{tick}-{uuid.uuid4().hex[:5]}",
             title=title,
-            description=act.speech or act.intention or title,
+            description=(
+                society.describe_norm(act.norm)
+                if act.norm is not None
+                else act.speech or act.intention or title
+            ),
             kind=kind,
+            norm=act.norm,
             enacted_day=day,
             enacted_by=villager.id,
+            demolish_id=act.target_id if kind == "construction" else None,
         )
         pol.laws.append(law)
         pol.laws = pol.laws[-20:]
@@ -194,6 +226,12 @@ def close_election(engine: SimulationEngine) -> WorldEvent:
 
 def enact_law_effects(engine: SimulationEngine, law: Law, actor: Villager) -> str:
     pol = engine.state.politics
+    if law.norm is not None:
+        return society.enact_norm(engine, law)
+    if law.demolish_id is not None:
+        # Solo da permiso: el derribo lo tienen que hacer los vecinos
+        site = forestry.find_site(engine, law.demolish_id)
+        return f"Se aprueba derribar {site.name}." if site else "Ya no había nada que derribar."
     text = f"{law.title} {law.description}".lower()
     if (
         law.kind == "regime_change"
@@ -236,7 +274,11 @@ def enact_law_effects(engine: SimulationEngine, law: Law, actor: Villager) -> st
         pol.tax_rate = min(3, pol.tax_rate + 1)
         collected = 0
         for v in engine.state.villagers:
-            if v.id != actor.id and v.coins >= pol.tax_rate:
+            if (
+                v.id != actor.id
+                and v.coins >= pol.tax_rate
+                and not society.is_refusing(v, "tax")
+            ):
                 v.coins -= pol.tax_rate
                 collected += pol.tax_rate
         actor.coins += collected
@@ -276,6 +318,7 @@ def enact_law_effects(engine: SimulationEngine, law: Law, actor: Villager) -> st
                 for ty in range(by, by + spec["height"]):
                     for tx in range(bx, bx + spec["width"]):
                         engine.state.world_map.tiles[ty][tx] = "construction"
+                engine.state.world_map.revision += 1
                 return f"Se aprueba la obra de {spec['name']}."
         return "Se impulsa la construcción comunal."
 

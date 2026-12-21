@@ -1,0 +1,99 @@
+/* Chat «Pregunta al pueblo» */
+.guide-launch {
+  position: absolute;
+  z-index: 1;
+  right: var(--inset);
+  bottom: calc(var(--inset) + 56px);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 13px;
+  color: var(--accent-amber);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.guide-launch:hover { background: var(--bg-hover); }
+
+@container (max-width: 530px) {
+  /* Deja sitio al aviso de pausa */
+  .guide-launch { bottom: calc(var(--inset) + 104px); }
+}
+
+.guide-panel {
+  position: absolute;
+  z-index: 4;
+  top: calc(var(--inset) + 56px);
+  right: var(--inset);
+  bottom: calc(var(--inset) + 56px);
+  width: min(370px, calc(100% - 2 * var(--inset)));
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-panel);
+  color: var(--text-primary);
+}
+.guide-panel header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.guide-panel h2 { margin: 0; font-size: 16px; }
+.guide-log {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+.guide-log p { margin: 0; white-space: pre-line; }
+.guide-examples { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; }
+.guide-examples p { color: var(--text-secondary); }
+.guide-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 92%;
+  padding: 8px 11px;
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+}
+.guide-turn.user { align-self: flex-end; background: var(--accent-blue-soft); }
+.guide-turn.guide { align-self: flex-start; }
+.guide-turn small, .guide-turn.waiting { color: var(--text-muted); }
+.guide-turn small { font-size: 11px; }
+.guide-turn button.tag { cursor: pointer; }
+.guide-error { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; color: var(--accent-red); }
+.guide-panel form, .guide-login {
+  padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border-subtle);
+}
+.guide-panel form { display: flex; gap: 7px; }
+.guide-panel form .text-input { flex: 1; min-width: 0; }
+.guide-login { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; font-size: 13px; }
+.guide-login p { margin: 0; color: var(--text-secondary); }
+
+@media (max-width: 900px) {
+  .guide-panel {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    width: auto;
+    border: 0;
+    border-radius: 0;
+    padding-top: env(safe-area-inset-top);
+  }
+  /* Con 16px iOS no amplía la página al escribir */
+  .guide-panel form .text-input { font-size: 16px; }
+}

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # Tipos literales compartidos
 TileType = Literal[
@@ -16,6 +16,7 @@ TileType = Literal[
     "house",
     "work_zone",
     "plaza",
+    "fountain",
     "farm",
     "forest_resource",
     "tavern",
@@ -72,7 +73,74 @@ ActionType = Literal[
     "vote",
     "propose_law",
     "decree",
+    "give",
+    "ask",
+    "promise",
+    "take",
+    "teach",
+    "follow",
+    "refuse",
+    "found_group",
+    "join_group",
+    "leave_group",
+    "invent",
+    "attack",
+    "hunt",
+    "heal",
+    "court",
+    "break_up",
+    "fell_tree",
+    "demolish",
 ]
+
+# Piezas con las que se componen metas y acciones inventadas
+StepKind = Literal[
+    "go",
+    "gather",
+    "craft",
+    "build",
+    "talk",
+    "give",
+    "ask",
+    "promise",
+    "take",
+    "teach",
+    "follow",
+    "refuse",
+    "found_group",
+    "join_group",
+    "leave_group",
+    "propose_norm",
+    "run_for_mayor",
+    "attack",
+    "hunt",
+    "heal",
+    "court",
+    "break_up",
+    "fell_tree",
+    "demolish",
+]
+
+SkillType = Literal["gathering", "crafting", "baking", "healing", "smithing"]
+
+GroupKind = Literal["guild", "family", "faction", "business"]
+
+RefusalKind = Literal["work", "tax", "trade"]
+
+NormTrigger = Literal[
+    "steal", "break_promise", "refuse_help", "refuse_work", "carry_weapons", "help",
+    "assault", "vandalism",
+]
+
+AnimalSpecies = Literal[
+    "rabbit", "pheasant", "fox", "goat", "deer", "boar", "wolf", "bear"
+]
+
+AnimalState = Literal["wandering", "fleeing", "hunting"]
+
+NormEffect = Literal["fine", "compensate", "shame", "expel", "reward"]
+
+MemoryKind = Literal["fact", "rumor", "opinion", "reflection"]
 
 RegimeType = Literal["democracy", "oligarchy", "dictatorship", "anarchy"]
 
@@ -84,11 +152,12 @@ LawKind = Literal[
     "welfare",
     "security",
     "custom",
+    "norm",
 ]
 
 ActionStatus = Literal["idle", "in_progress", "completed", "cancelled", "failed"]
 
-DecisionSource = Literal["ollama", "rules_demo", "engine_fallback"]
+DecisionSource = Literal["ollama", "rules_demo", "engine_fallback", "plan"]
 
 EventType = Literal[
     "action",
@@ -160,6 +229,9 @@ class MapZone(BaseModel):
     width: int
     height: int
     owner_id: str | None = None
+    # Trabajo acumulado para derribarlo y quién ha puesto el hombro
+    demolition_work: int = 0
+    demolition_workers: list[str] = Field(default_factory=list)
 
     @property
     def center(self) -> Position:
@@ -183,6 +255,13 @@ class WorldMap(BaseModel):
     tiles: list[list[TileType]]
     zones: list[MapZone]
     resource_nodes: list[ResourceNode]
+    # Sube con cada cambio de casillas o zonas
+    revision: int = 0
+    # Casillas taladas y contadores del límite del bosque
+    cleared: list[tuple[int, int]] = Field(default_factory=list)
+    initial_trees: int = 0
+    felled_day: int = 0
+    felled_today: int = 0
 
 
 class VillagerAppearance(BaseModel):
@@ -201,7 +280,148 @@ class VillagerNeeds(BaseModel):
     social: float = Field(default=70.0, ge=0.0, le=100.0)
 
 
-class ActiveAction(BaseModel):
+class NormRule(BaseModel):
+    """Regla «quien haga X, consecuencia Y», compuesta solo de piezas del catálogo."""
+
+    trigger: NormTrigger
+    effect: NormEffect = "fine"
+    amount: int = Field(default=2, ge=0, le=10)
+    scope_group_id: str | None = None
+
+    @model_validator(mode="after")
+    def _coherent(self) -> NormRule:
+        # Solo se premia ayudar, y ayudar solo puede premiarse
+        if self.trigger == "help":
+            self.effect = "reward"
+        elif self.effect == "reward":
+            self.effect = "fine"
+        return self
+
+
+class PrimitiveParams(BaseModel):
+    """Parámetros comunes a decisiones, acciones en curso y pasos de un plan."""
+
+    resource: ResourceType | None = None
+    # En las metas es un total a reunir y puede superar lo que se maneja de una vez
+    amount: int = Field(default=0, ge=0, le=9999)
+    coins: int = Field(default=0, ge=0, le=50)
+    due_days: int = Field(default=0, ge=0, le=7)
+    skill: SkillType | None = None
+    group_name: str | None = Field(default=None, max_length=50)
+    group_kind: GroupKind | None = None
+    refuse_what: RefusalKind | None = None
+    norm: NormRule | None = None
+
+
+class PlanStep(PrimitiveParams):
+    """Paso de una meta. El motor lo ejecuta y comprueba; nunca se da por hecho."""
+
+    id: str
+    kind: StepKind
+    description: str = ""
+    target_id: str | None = None
+    building_type: BuildingType | None = None
+    status: Literal["pending", "done", "failed"] = "pending"
+    progress: int = 0
+    attempts: int = 0
+    spent: int = 0
+    is_alternative: bool = False
+
+
+class Goal(BaseModel):
+    id: str
+    title: str
+    reason: str = ""
+    origin: Literal["rules", "ollama", "invented"] = "rules"
+    status: Literal["active", "completed", "abandoned"] = "active"
+    created_day: int = 1
+    closed_day: int | None = None
+    steps: list[PlanStep] = Field(default_factory=list)
+    setbacks: list[str] = Field(default_factory=list)
+
+
+class Opinion(BaseModel):
+    """Conclusión que un habitante saca de lo vivido con alguien."""
+
+    target_id: str
+    text: str
+    stance: int = Field(default=0, ge=-100, le=100)
+    day: int = 1
+
+
+class Refusal(BaseModel):
+    what: RefusalKind
+    target_id: str | None = None
+    until_day: int
+    reason: str = ""
+
+
+class SocialRequest(BaseModel):
+    """Petición de un vecino a otro, pendiente de que el otro decida."""
+
+    id: str
+    from_id: str
+    to_id: str
+    resource: ResourceType | None = None
+    amount: int = Field(default=0, ge=0)
+    coins: int = Field(default=0, ge=0)
+    skill: SkillType | None = None
+    group_id: str | None = None
+    repay_days: int = Field(default=0, ge=0)
+    text: str = ""
+    created_day: int
+    status: Literal["open", "accepted", "refused", "expired"] = "open"
+
+
+class SocialPromise(BaseModel):
+    id: str
+    from_id: str
+    to_id: str
+    resource: ResourceType | None = None
+    amount: int = Field(default=0, ge=0)
+    coins: int = Field(default=0, ge=0)
+    due_day: int
+    text: str = ""
+    status: Literal["open", "kept", "broken"] = "open"
+
+
+class Group(BaseModel):
+    id: str
+    name: str
+    kind: GroupKind = "guild"
+    purpose: str = ""
+    resource: ResourceType | None = None
+    founder_id: str
+    members: list[str] = Field(default_factory=list)
+    treasury: int = Field(default=0, ge=0)
+    founded_day: int
+    active: bool = True
+
+
+class Incident(BaseModel):
+    """Lo que ocurrió cuando alguien hizo algo que una norma puede premiar o castigar."""
+
+    id: str
+    day: int
+    time_str: str
+    trigger: NormTrigger
+    actor_id: str
+    victim_id: str | None = None
+    witnesses: list[str] = Field(default_factory=list)
+    norm_id: str | None = None
+    outcome: str
+
+
+class SocietyState(BaseModel):
+    groups: list[Group] = Field(default_factory=list)
+    requests: list[SocialRequest] = Field(default_factory=list)
+    promises: list[SocialPromise] = Field(default_factory=list)
+    incidents: list[Incident] = Field(default_factory=list)
+    treasury: int = Field(default=0, ge=0)
+    rewarded_today: list[str] = Field(default_factory=list)
+
+
+class ActiveAction(PrimitiveParams):
     action: ActionType
     status: ActionStatus = "in_progress"
     target_id: str | None = None
@@ -220,6 +440,12 @@ class ActiveAction(BaseModel):
     building_type: BuildingType | None = None
     law_title: str | None = None
     law_kind: LawKind | None = None
+    support: bool = True
+    attempt: str | None = None
+    invented_steps: list[PlanStep] = Field(default_factory=list)
+    plan_id: str | None = None
+    step_id: str | None = None
+    chases: int = 0
     source: DecisionSource = "rules_demo"
 
 
@@ -243,6 +469,28 @@ class Memory(BaseModel):
     importance: int = Field(default=5, ge=1, le=10)
     description: str
     is_private: bool = False
+    kind: MemoryKind = "fact"
+    # A quién retrata el recuerdo y si lo deja bien (+) o mal (-)
+    about_id: str | None = None
+    valence: int = Field(default=0, ge=-3, le=3)
+    # De quién lo oyó y qué suceso lo originó, para no contarlo dos veces
+    source_id: str | None = None
+    origin_id: str | None = None
+
+
+class Animal(BaseModel):
+    """Animal salvaje de paso por los alrededores."""
+
+    id: str
+    species: AnimalSpecies
+    position: Position
+    health: float = Field(ge=0.0)
+    max_health: float = Field(gt=0.0)
+    state: AnimalState = "wandering"
+    target_id: str | None = None
+    leaves_tick: int
+    # Daño hecho por cada vecino, para repartir la comida
+    hunters: dict[str, float] = Field(default_factory=dict)
 
 
 class Villager(BaseModel):
@@ -276,9 +524,23 @@ class Villager(BaseModel):
     conversation_participants: list[str] = Field(default_factory=list)
     conversation_turns_left: int = 0
     last_heard_speech: str | None = None
+    current_goal: Goal | None = None
+    side_plan: Goal | None = None
+    past_goals: list[Goal] = Field(default_factory=list)
+    opinions: list[Opinion] = Field(default_factory=list)
+    refusals: list[Refusal] = Field(default_factory=list)
+    skills: dict[SkillType, int] = Field(default_factory=dict)
+    last_reflection: str = ""
+    last_reflection_day: int = 0
+    last_reflection_tick: int = 0
+    needs_reflection: bool = False
+    health: float = Field(default=100.0, ge=0.0, le=100.0)
+    recovering_until_tick: int | None = None
+    partner_id: str | None = None
+    partner_since_day: int | None = None
 
 
-class LLMDecision(BaseModel):
+class LLMDecision(PrimitiveParams):
     """Respuesta estructurada esperada del modelo local o del motor de reglas."""
 
     action: ActionType
@@ -294,6 +556,9 @@ class LLMDecision(BaseModel):
     building_type: BuildingType | None = None
     law_title: str | None = None
     law_kind: LawKind | None = None
+    support: bool = True
+    attempt: str | None = Field(default=None, max_length=240)
+    steps: list[PlanStep] = Field(default_factory=list)
 
 
 class ConstructionProject(BaseModel):
@@ -310,6 +575,8 @@ class ConstructionProject(BaseModel):
     stone_have: int = Field(default=0, ge=0)
     completed: bool = False
     started_by: str | None = None
+    demolition_work: int = 0
+    demolition_workers: list[str] = Field(default_factory=list)
 
 
 class Law(BaseModel):
@@ -320,6 +587,9 @@ class Law(BaseModel):
     enacted_day: int
     enacted_by: str | None = None
     active: bool = True
+    norm: NormRule | None = None
+    # Edificio que esta ley o decreto manda derribar
+    demolish_id: str | None = None
 
 
 class Proposal(BaseModel):
@@ -333,6 +603,10 @@ class Proposal(BaseModel):
     votes_for: list[str] = Field(default_factory=list)
     votes_against: list[str] = Field(default_factory=list)
     status: Literal["open", "passed", "rejected"] = "open"
+    norm: NormRule | None = None
+    demolish_id: str | None = None
+    # Día en que se rechazó, para que su autor no la repita enseguida
+    closed_day: int | None = None
 
 
 class PoliticsState(BaseModel):
@@ -364,6 +638,25 @@ class AdminInterventionRequest(BaseModel):
     message: str | None = None
 
 
+class CivicOption(BaseModel):
+    id: str
+    label: str
+
+
+class CivicQuestion(BaseModel):
+    """Consulta corta sobre un solo asunto serio, con respuestas cerradas."""
+
+    villager_id: str
+    name: str
+    tick: int
+    kind: Literal["proposal", "election", "candidacy", "norm"]
+    subject: str
+    target_id: str | None = None
+    facts: list[str]
+    question: str
+    options: list[CivicOption]
+
+
 class DecisionRequestContext(BaseModel):
     """Contexto acotado que el motor entrega al servicio de inferencia."""
 
@@ -382,6 +675,7 @@ class DecisionRequestContext(BaseModel):
     memories: list[Memory]
     relationships: list[Relationship]
     available_actions: list[dict[str, Any]]
+    autonomy: dict[str, Any] = Field(default_factory=dict)
 
 
 class WorldClock(BaseModel):
@@ -442,6 +736,7 @@ class WorldState(BaseModel):
     clock: WorldClock
     world_map: WorldMap
     villagers: list[Villager]
+    animals: list[Animal] = Field(default_factory=list)
     global_resources: dict[ResourceType, int]
     market_prices: dict[str, int] = Field(
         default_factory=lambda: {
@@ -458,6 +753,7 @@ class WorldState(BaseModel):
     )
     environment: EnvironmentState = Field(default_factory=EnvironmentState)
     politics: PoliticsState = Field(default_factory=PoliticsState)
+    society: SocietyState = Field(default_factory=SocietyState)
     recent_events: list[WorldEvent] = Field(default_factory=list)
     daily_summaries: list[DailySummary] = Field(default_factory=list)
     inference_metrics: InferenceMetrics = Field(default_factory=InferenceMetrics)

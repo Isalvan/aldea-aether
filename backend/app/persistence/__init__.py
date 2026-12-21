@@ -1,4 +1,4 @@
-"""Persistencia SQLite transaccional y gestor de partidas para Mundo de IA."""
+"""Persistencia SQLite transaccional y gestor de partidas para Aldea Aether."""
 
 from app.persistence.repository import WorldRepository
 from app.persistence.saves import SaveManager

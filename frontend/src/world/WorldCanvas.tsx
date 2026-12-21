@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import Phaser from 'phaser';
-import { Crosshair, Focus, Maximize, Minimize, Minus, Network, Plus, Tags } from 'lucide-react';
+import { Crosshair, Focus, Heart, Maximize, Minimize, Minus, Network, Plus, Tags } from 'lucide-react';
 import type { Relationship, WorldState } from '../types/world';
 import { VillageScene } from './VillageScene';
 
@@ -148,7 +148,11 @@ export function WorldCanvas({
               )}
             </div>
             {showRelationships && (
-              <div className="map-chip legend"><span>Amistad</span><span>Tensión</span></div>
+              <div className="map-chip legend">
+                <span className="friend">Amistad</span>
+                <span className="tension">Tensión</span>
+                <span className="partner"><Heart size={11} fill="currentColor" aria-hidden />Pareja</span>
+              </div>
             )}
           </div>
           <div className="map-chip zoom-controls" role="group" aria-label="Cámara">

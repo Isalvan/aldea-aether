@@ -55,7 +55,7 @@ export function logout() {
   setToken('');
 }
 
-async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body) headers.set('Content-Type', 'application/json');
   if (adminToken && (init?.method || path === '/api/saves')) {

@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react';
-import { Search, X } from 'lucide-react';
+import {
+  Bandage, Bed, Crosshair, Heart, HeartCrack, PawPrint, Search, Swords, X,
+} from 'lucide-react';
 import {
   EVENT_TYPE_LABELS,
   type EventType,
@@ -13,14 +15,16 @@ interface TimelinePanelProps {
   onSelectVillager: (villagerId: string) => void;
 }
 
-type FilterKey = 'all' | 'conversation' | 'decision' | 'trade' | 'action';
+type FilterKey = 'all' | 'stories' | 'conversation' | 'decision' | 'trade' | 'action' | 'world';
 
 const FILTERS: { key: FilterKey; label: string }[] = [
   { key: 'all', label: 'Todos' },
+  { key: 'stories', label: 'Historias' },
   { key: 'conversation', label: 'Conversaciones' },
   { key: 'decision', label: 'Decisiones' },
   { key: 'trade', label: 'Intercambios' },
   { key: 'action', label: 'Acciones' },
+  { key: 'world', label: 'Mundo' },
 ];
 
 function eventStyleClass(type: EventType): string {
@@ -34,6 +38,24 @@ function eventStyleClass(type: EventType): string {
       return 'event-item type-trade';
     default:
       return 'event-item type-system';
+  }
+}
+
+/** Peleas, caídas, fauna y parejas llevan icono y rótulo propios según sus metadatos. */
+function eventKind({ metadata }: WorldEvent): { label: string; icon: typeof Swords; tone: string } | null {
+  if (metadata.knockout === true && !metadata.primitive) return { label: 'Caída', icon: Bed, tone: 'fall' };
+  if (typeof metadata.animal_event === 'string') {
+    return metadata.animal_event === 'attack'
+      ? { label: 'Ataque animal', icon: PawPrint, tone: 'beast' }
+      : { label: 'Fauna', icon: PawPrint, tone: 'fauna' };
+  }
+  switch (metadata.primitive) {
+    case 'attack': return { label: 'Pelea', icon: Swords, tone: 'fight' };
+    case 'hunt': return { label: 'Caza', icon: Crosshair, tone: 'fauna' };
+    case 'heal': return { label: 'Cura', icon: Bandage, tone: 'fauna' };
+    case 'court': return { label: 'Cortejo', icon: Heart, tone: 'love' };
+    case 'break_up': return { label: 'Ruptura', icon: HeartCrack, tone: 'love' };
+    default: return null;
   }
 }
 
@@ -56,8 +78,13 @@ export function TimelinePanel({
     const ordered = [...events].sort((a, b) => b.tick - a.tick);
     return ordered
       .filter((e) => {
-        if (filter === 'conversation') {
+        if (filter === 'stories') {
+          // Metas, robos, promesas, rumores... lo que nace de sus propias decisiones
+          if (!e.metadata.primitive && !eventKind(e)) return false;
+        } else if (filter === 'conversation') {
           if (e.event_type !== 'conversation' && e.event_type !== 'social') return false;
+        } else if (filter === 'world') {
+          if (e.event_type !== 'world' && e.event_type !== 'system') return false;
         } else if (filter !== 'all' && e.event_type !== filter) {
           return false;
         }
@@ -140,11 +167,18 @@ export function TimelinePanel({
         <div className="timeline-list">
           {filtered.map((ev) => {
             const actorName = ev.actor_id ? villagerNames.get(ev.actor_id) : null;
+            const kind = eventKind(ev);
+            const KindIcon = kind?.icon;
+            // Los ataques de animales no tienen autor humano: se enlaza a la víctima.
+            const linkedId = ev.actor_id && actorName ? ev.actor_id : kind ? ev.target_id : null;
+            const linkedName = linkedId ? villagerNames.get(linkedId) : null;
             return (
-              <article key={ev.id} className={eventStyleClass(ev.event_type)}>
+              <article key={ev.id}
+                className={kind ? `event-item kind-${kind.tone}` : eventStyleClass(ev.event_type)}>
                 <div className="event-header">
                   <span className="event-badge">
-                    {EVENT_TYPE_LABELS[ev.event_type] ?? ev.event_type}
+                    {KindIcon && <KindIcon size={13} aria-hidden />}
+                    {kind?.label ?? EVENT_TYPE_LABELS[ev.event_type] ?? ev.event_type}
                   </span>
                   <span style={{ fontFamily: 'var(--font-mono)' }}>
                     Día {ev.day} · {ev.time_str}
@@ -162,11 +196,11 @@ export function TimelinePanel({
                     “{ev.speech}”
                   </div>
                 )}
-                {ev.actor_id && actorName && (
+                {linkedId && linkedName && (
                   <div>
                     <button
                       type="button"
-                      onClick={() => onSelectVillager(ev.actor_id!)}
+                      onClick={() => onSelectVillager(linkedId)}
                       style={{
                         background: 'none',
                         border: 'none',
@@ -175,7 +209,7 @@ export function TimelinePanel({
                         fontSize: '11px',
                       }}
                     >
-                      Ver a {actorName} →
+                      Ver a {linkedName} →
                     </button>
                   </div>
                 )}

@@ -1,8 +1,12 @@
-"""Generación reproducible con semilla del mapa 2D de Aldea Aether (48x36)."""
+"""Generación reproducible con semilla del mapa 2D de Aldea Aether (72x54).
+
+El pueblo ocupa el centro, con el trazado de 48x36, y lo rodea un anillo de bosque."""
 
 from __future__ import annotations
 
+import heapq
 import random
+from collections.abc import Iterable
 
 from app.schemas import (
     ConstructionProject,
@@ -10,11 +14,19 @@ from app.schemas import (
     Position,
     ResourceNode,
     TileType,
+    Villager,
     WorldMap,
 )
 
-MAP_WIDTH = 48
-MAP_HEIGHT = 36
+MAP_WIDTH = 72
+MAP_HEIGHT = 54
+# El pueblo de siempre, centrado dentro del mapa
+TOWN_WIDTH = 48
+TOWN_HEIGHT = 36
+OFFSET_X = (MAP_WIDTH - TOWN_WIDTH) // 2
+OFFSET_Y = (MAP_HEIGHT - TOWN_HEIGHT) // 2
+# Filas del borde en las que no se construye
+BUILD_MARGIN = 3
 
 WALKABLE_TILES: set[TileType] = {
     "grass",
@@ -79,6 +91,18 @@ def _paint_rect(
             tiles[ty][tx] = tile
 
 
+def occupied_by_places(world_map: WorldMap) -> set[tuple[int, int]]:
+    """Zonas y recursos, con una casilla de respiro alrededor."""
+    areas = [(z.x, z.y, z.width, z.height) for z in world_map.zones]
+    areas += [(n.position.x, n.position.y, 1, 1) for n in world_map.resource_nodes]
+    return {
+        (tx, ty)
+        for x, y, w, h in areas
+        for tx in range(x - 1, x + w + 1)
+        for ty in range(y - 1, y + h + 1)
+    }
+
+
 def find_buildable_plot(
     world_map: WorldMap,
     width: int = 3,
@@ -86,20 +110,15 @@ def find_buildable_plot(
     prefer_near: Position | None = None,
 ) -> tuple[int, int] | None:
     """Encuentra una parcela de pradera vacía edificable (sin superponer zonas ni recursos)."""
-    occupied: set[tuple[int, int]] = set()
-    for z in world_map.zones:
-        for tx in range(z.x - 1, z.x + z.width + 1):
-            for ty in range(z.y - 1, z.y + z.height + 1):
-                occupied.add((tx, ty))
-    for n in world_map.resource_nodes:
-        for dx in range(-1, 2):
-            for dy in range(-1, 2):
-                occupied.add((n.position.x + dx, n.position.y + dy))
+    occupied = occupied_by_places(world_map)
+    plaza = get_zone_by_id(world_map, "plaza-central")
+    # Solo sirven los claros a los que se llega andando
+    reach = _reachable(world_map, (plaza.x, plaza.y)) if plaza else None
 
     ref = prefer_near or Position(x=world_map.width // 2, y=world_map.height // 2)
     candidates: list[tuple[int, int, int]] = []
-    for y in range(2, world_map.height - height - 2):
-        for x in range(2, world_map.width - width - 2):
+    for y in range(BUILD_MARGIN, world_map.height - height - BUILD_MARGIN):
+        for x in range(BUILD_MARGIN, world_map.width - width - BUILD_MARGIN):
             ok = True
             for ty in range(y, y + height):
                 for tx in range(x, x + width):
@@ -108,6 +127,12 @@ def find_buildable_plot(
                         break
                 if not ok:
                     break
+            # La fachada sur es la entrada y debe quedar libre
+            ok = ok and all(
+                is_walkable(world_map, tx, y + height)
+                and (reach is None or (tx, y + height) in reach)
+                for tx in range(x, x + width)
+            )
             if ok:
                 cx, cy = x + width // 2, y + height // 2
                 dist = abs(cx - ref.x) + abs(cy - ref.y)
@@ -118,6 +143,79 @@ def find_buildable_plot(
     candidates.sort(key=lambda item: item[0])
     _, bx, by = candidates[0]
     return bx, by
+
+
+def _reachable(world_map: WorldMap, start: tuple[int, int]) -> set[tuple[int, int]]:
+    seen = {start}
+    pending = [start]
+    while pending:
+        x, y = pending.pop()
+        for pos in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if pos not in seen and is_walkable(world_map, *pos):
+                seen.add(pos)
+                pending.append(pos)
+    return seen
+
+
+def place_scenery(
+    world_map: WorldMap,
+    villagers: Iterable[Villager] = (),
+    project: ConstructionProject | None = None,
+) -> None:
+    """Fija la fuente y la arboleda como obstáculos reales.
+
+    Depende solo de la semilla y de cada casilla, así que repetirla al cargar una
+    partida antigua la actualiza y en una ya actualizada no cambia nada. Con el bosque
+    ya fijado no se planta más: lo talado y lo derribado se quedan despejados.
+    """
+    tiles = world_map.tiles
+    plaza = get_zone_by_id(world_map, "plaza-central")
+    if plaza is not None:
+        cx, cy = plaza.x + plaza.width // 2, plaza.y + plaza.height // 2
+        _paint_rect(tiles, cx - 1, cy, 2, 2, "fountain")
+    if world_map.initial_trees:
+        return
+
+    areas = [(z.x, z.y, z.width, z.height) for z in world_map.zones]
+    areas += [(n.position.x, n.position.y, 1, 1) for n in world_map.resource_nodes]
+    residents = [(v.position.x, v.position.y) for v in villagers]
+    areas += [(x, y, 1, 1) for x, y in residents]
+    if project is not None:
+        areas.append((project.x, project.y, project.width, project.height))
+    protected = {
+        (tx, ty)
+        for x, y, w, h in areas
+        for tx in range(x - 1, x + w + 1)
+        for ty in range(y - 1, y + h + 1)
+    }
+
+    before = [row[:] for row in tiles]
+    for y in range(world_map.height):
+        for x in range(world_map.width):
+            if before[y][x] != "grass" or (x, y) in protected:
+                continue
+            # La copa ocupa las dos casillas de arriba: no debe tapar caminos ni casas
+            if any(before[ty][x] not in ("grass", "tree") for ty in range(max(0, y - 2), y)):
+                continue
+            edge = min(x, y, world_map.width - 1 - x, world_map.height - 1 - y)
+            density = 1.0 if edge == 0 else 0.5 if edge < 3 else 1 / 12
+            if random.Random(f"{world_map.seed}:{x}:{y}").random() < density:
+                tiles[y][x] = "tree"
+
+    if plaza is None:
+        return
+    connected = _reachable(world_map, (plaza.x, plaza.y))
+    must_reach = [(z.x, z.y) for z in world_map.zones]
+    must_reach += [pos for pos in residents if is_walkable(world_map, *pos)]
+    if not connected.issuperset(must_reach):
+        for y, row in enumerate(before):
+            tiles[y][:] = row
+        return
+    # Los claros cerrados por la arboleda también son bosque, nunca un destino
+    for y in range(world_map.height):
+        for x in range(world_map.width):
+            if tiles[y][x] == "grass" and (x, y) not in connected:
+                tiles[y][x] = "tree"
 
 
 def materialize_building(world_map: WorldMap, project: ConstructionProject) -> MapZone:
@@ -131,6 +229,7 @@ def materialize_building(world_map: WorldMap, project: ConstructionProject) -> M
         project.height,
         tile_type,
     )
+    world_map.revision += 1
     zone = MapZone(
         id=f"built-{project.id}",
         name=project.name,
@@ -145,10 +244,133 @@ def materialize_building(world_map: WorldMap, project: ConstructionProject) -> M
 
 
 def create_world_map(seed: int = 42) -> WorldMap:
-    """Construye un mapa 2D determinista de 48x36 con amplias praderas edificables."""
+    """Construye el mapa: el pueblo en el centro y el bosque alrededor."""
+    world_map = create_town_map(seed)
+    expand_map(world_map)
+    return world_map
+
+
+# Senderos que salen del pueblo hasta los bordes, en coordenadas del mapa grande
+_TRAIL_ENDS = [(35, 0), (36, MAP_HEIGHT - 1), (0, 26), (MAP_WIDTH - 1, 27)]
+# (id, nombre de la zona, tipo de zona, recurso, nombre del recurso, x, y)
+_WILD = [
+    ("wild-berries", "Claro de las Moras", "food_source", "food", "Moras silvestres", 4, 6),
+    ("wild-herbs", "Hondonada Umbría", "resource_source", "herbs", "Hierbas del bosque", 63, 6),
+    ("wild-stone", "Peñas del Bosque", "resource_source", "stone", "Piedra suelta", 5, 45),
+]
+_CLEARINGS = 7
+
+
+def _carve(world_map: WorldMap, start: tuple[int, int], goal: tuple[int, int]) -> None:
+    """Abre una senda hasta `goal` por donde menos árboles haya que quitar."""
+    tiles = world_map.tiles
+    best = {start: 0}
+    came: dict[tuple[int, int], tuple[int, int]] = {}
+    pending = [(0, start)]
+    while pending:
+        cost, current = heapq.heappop(pending)
+        if current == goal:
+            break
+        if cost > best[current]:
+            continue
+        x, y = current
+        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if not (0 <= nx < world_map.width and 0 <= ny < world_map.height):
+                continue
+            tile = tiles[ny][nx]
+            if tile in ("water", "fountain"):
+                continue
+            step = 6 if tile in ("tree", "rock") else 1
+            if cost + step < best.get((nx, ny), 10**9):
+                best[(nx, ny)] = cost + step
+                came[(nx, ny)] = current
+                heapq.heappush(pending, (cost + step, (nx, ny)))
+    node = goal
+    while node in came:
+        x, y = node
+        inside_town = (
+            OFFSET_X <= x < OFFSET_X + TOWN_WIDTH and OFFSET_Y <= y < OFFSET_Y + TOWN_HEIGHT
+        )
+        if tiles[y][x] in ("tree", "rock") or (tiles[y][x] == "grass" and not inside_town):
+            tiles[y][x] = "path"
+        node = came[node]
+
+
+def expand_map(world_map: WorldMap) -> None:
+    """Rodea de bosque un mapa de 48x36, desplazando todo lo que contiene.
+
+    Sirve igual para un mundo nuevo y para una partida antigua.
+    """
+    dx, dy = OFFSET_X, OFFSET_Y
+    rng = random.Random(f"{world_map.seed}:bosque")
+    tiles: list[list[TileType]] = [
+        ["tree" for _ in range(MAP_WIDTH)] for _ in range(MAP_HEIGHT)
+    ]
+    ring = [
+        (x, y)
+        for y in range(MAP_HEIGHT)
+        for x in range(MAP_WIDTH)
+        if not (dx <= x < dx + TOWN_WIDTH and dy <= y < dy + TOWN_HEIGHT)
+    ]
+    for x, y in ring:
+        if rng.random() < 0.04:
+            tiles[y][x] = "rock"
+    for y, row in enumerate(world_map.tiles):
+        tiles[y + dy][dx : dx + TOWN_WIDTH] = row
+
+    # Claros repartidos por el anillo, lejos de las filas del borde
+    open_ring = [
+        (x, y) for x, y in ring if 5 <= x < MAP_WIDTH - 5 and 4 <= y < MAP_HEIGHT - 4
+    ]
+    clearings: list[tuple[int, int]] = []
+    for _ in range(200):
+        cx, cy = rng.choice(open_ring)
+        if any(abs(cx - x) + abs(cy - y) < 14 for x, y in clearings):
+            continue
+        clearings.append((cx, cy))
+        rx, ry = rng.randint(2, 3), 2
+        for x, y in ring:
+            if ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1.1 and 3 <= y < MAP_HEIGHT - 3:
+                tiles[y][x] = "grass"
+        if len(clearings) == _CLEARINGS:
+            break
+
+    world_map.width, world_map.height, world_map.tiles = MAP_WIDTH, MAP_HEIGHT, tiles
+    for zone in world_map.zones:
+        zone.x += dx
+        zone.y += dy
+    for node in world_map.resource_nodes:
+        node.position = Position(x=node.position.x + dx, y=node.position.y + dy)
+
+    for zone_id, name, zone_type, resource, node_name, x, y in _WILD:
+        _paint_rect(tiles, x - 1, y - 1, 3, 3, "farm" if resource == "food" else "forest_resource")
+        world_map.zones.append(
+            MapZone(id=zone_id, name=name, zone_type=zone_type, x=x - 1, y=y - 1, width=3, height=3)
+        )
+        world_map.resource_nodes.append(
+            ResourceNode(
+                id=f"node-{zone_id}", name=node_name, resource_type=resource,
+                position=Position(x=x, y=y), amount=8, max_amount=10, regen_rate=0.08,
+            )
+        )
+
+    plaza = get_zone_by_id(world_map, "plaza-central")
+    if plaza is not None:
+        hub = (plaza.x, plaza.y)
+        goals = [*_TRAIL_ENDS, *((x, y) for *_, x, y in _WILD), *clearings]
+        for goal in goals:
+            _carve(world_map, hub, goal)
+
+    world_map.initial_trees = sum(row.count("tree") for row in tiles)
+    world_map.cleared = []
+    world_map.revision += 1
+
+
+def create_town_map(seed: int = 42) -> WorldMap:
+    """El pueblo original de 48x36, determinista y con amplias praderas edificables."""
     rng = random.Random(seed)
     tiles: list[list[TileType]] = [
-        ["grass" for _ in range(MAP_WIDTH)] for _ in range(MAP_HEIGHT)
+        ["grass" for _ in range(TOWN_WIDTH)] for _ in range(TOWN_HEIGHT)
     ]
 
     # Estanque pintoresco al noreste y arroyo al suroeste (en los márgenes)
@@ -346,12 +568,12 @@ def create_world_map(seed: int = 42) -> WorldMap:
             for ty in range(z.y - 1, z.y + z.height + 1):
                 protected.add((tx, ty))
 
-    for y in range(MAP_HEIGHT):
-        for x in range(MAP_WIDTH):
+    for y in range(TOWN_HEIGHT):
+        for x in range(TOWN_WIDTH):
             if tiles[y][x] != "grass" or (x, y) in protected:
                 continue
             # Mantener amplios claros edificables cerca de la aldea (densidad baja de árboles/rocas)
-            near_border = x < 4 or x >= MAP_WIDTH - 4 or y < 4 or y >= MAP_HEIGHT - 4
+            near_border = x < 4 or x >= TOWN_WIDTH - 4 or y < 4 or y >= TOWN_HEIGHT - 4
             tree_prob = 0.14 if near_border else 0.025
             rock_prob = 0.03 if near_border else 0.01
             roll = rng.random()
@@ -360,11 +582,13 @@ def create_world_map(seed: int = 42) -> WorldMap:
             elif roll < tree_prob + rock_prob:
                 tiles[y][x] = "rock"
 
-    return WorldMap(
-        width=MAP_WIDTH,
-        height=MAP_HEIGHT,
+    world_map = WorldMap(
+        width=TOWN_WIDTH,
+        height=TOWN_HEIGHT,
         seed=seed,
         tiles=tiles,
         zones=zones,
         resource_nodes=resource_nodes,
     )
+    place_scenery(world_map)
+    return world_map

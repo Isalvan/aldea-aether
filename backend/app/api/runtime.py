@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 import logging
 from typing import Any
 
@@ -17,10 +18,12 @@ from app.schemas import (
     DailySummary,
     InferenceMode,
     SaveSlot,
+    Villager,
     WSMessage,
     WorldEvent,
     WorldState,
 )
+from app.simulation import civic, planning
 from app.simulation.engine import SimulationEngine
 
 logger = logging.getLogger(__name__)
@@ -43,6 +46,9 @@ class AppRuntime:
         self.engine = SimulationEngine(settings=settings, repository=self.repository)
         self.inference = InferenceService(settings=settings, provider=provider)
         self.ws_manager = ConnectionManager()
+        self.civic_desk = civic.CivicDesk()
+        # Con el modelo al mando, las reglas dejan lo serio en sus manos
+        self.engine.llm_active = lambda: self.inference.active_mode == "ollama"
 
         # Sincronizar modo inicial si el mundo cargado tenía otro modo configurado
         loaded_mode = self.engine.state.inference_metrics.mode
@@ -52,7 +58,7 @@ class AppRuntime:
         self._loop_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._broadcast_tasks: set[asyncio.Task[None]] = set()
-        self._last_zone_count: int = len(self.engine.state.world_map.zones)
+        self._last_map_revision: int = self.engine.state.world_map.revision
 
     async def startup(self) -> None:
         """Comprueba Ollama, sincroniza métricas y arranca el bucle de simulación."""
@@ -63,7 +69,7 @@ class AppRuntime:
         if self.start_background_loop and (self._loop_task is None or self._loop_task.done()):
             self._loop_task = asyncio.create_task(
                 self._simulation_loop(),
-                name="mundo-ia-simulation-loop",
+                name="aldea-aether-simulation-loop",
             )
 
     async def shutdown(self) -> None:
@@ -146,15 +152,38 @@ class AppRuntime:
                         on_summary_applied=self._on_daily_summary_applied,
                     )
 
+        for villager_id in self.engine.pop_pending_reflections():
+            villager = self.engine.get_villager(villager_id)
+            if villager is not None and self.inference.active_mode == "ollama":
+                self.inference.submit_reflection(
+                    context=planning.build_reflection_context(self.engine, villager),
+                    apply_reflection=partial(planning.apply_reflection, self.engine),
+                    is_paused=lambda: self.engine.state.clock.paused,
+                    on_applied=self._on_async_decision_applied,
+                )
+
         needing = self.engine.get_villagers_needing_decision()
+
+        # Primero quien lleva más sin que el modelo decida por él: la cola es corta
+        needing.sort(key=lambda v: v.decision_source == "ollama")
+        clock = self.engine.state.clock
+        seconds_per_tick = self.settings.tick_interval_seconds / max(clock.speed, 0.1)
 
         for villager in needing:
             if self.inference.active_mode == "demo_rules":
                 self.inference.record_rules_decision()
-                ev = self.engine.decide_with_rules(villager.id)
-                if ev is not None:
-                    tick_events.append(ev)
-            else:
+                self.engine.decide_with_rules(villager.id)
+            elif self.engine.attend_body(villager):
+                continue  # Comer y dormir es rutina: el modelo se reserva para decidir
+            elif self._ask_civic(villager, seconds_per_tick):
+                continue
+            elif planning.advance_plan(self.engine, villager) is not None:
+                continue  # El plan ya decía qué tocaba: no hace falta consultar al modelo
+            elif villager.current_action is None and not self.inference.has_room(
+                seconds_per_tick
+            ):
+                self.engine.decide_with_rules(villager.id)
+            elif villager.current_action is None:
                 context = self.engine.build_decision_context(villager.id)
                 self.engine.mark_pending_decision(villager.id, True)
                 submitted = self.inference.submit_decision(
@@ -166,12 +195,43 @@ class AppRuntime:
                     current_tick=lambda: self.engine.state.clock.tick,
                     on_decision_applied=self._on_async_decision_applied,
                 )
-                if not submitted:
+                if submitted:
+                    self.civic_desk.decisions_since += 1
+                else:
                     self.engine.mark_pending_decision(villager.id, False)
 
+        tick_events += self.engine.take_fresh_events()
         self.engine.update_inference_metrics(self.inference.get_metrics())
         await self.broadcast_tick_update(tick_events)
         return tick_events
+
+    def _ask_civic(self, villager: Villager, seconds_per_tick: float) -> bool:
+        """Pregunta por un voto, una candidatura o una norma si le toca turno en la cola."""
+        desk, clock = self.civic_desk, self.engine.state.clock
+        if not (
+            self.inference.can_ask_civic
+            and desk.has_turn(clock.tick)
+            and self.inference.has_room(seconds_per_tick)
+        ):
+            return False
+        question = civic.next_question(self.engine, villager, desk)
+        if question is None:
+            return False
+        self.engine.mark_pending_decision(villager.id, True)
+        submitted = self.inference.submit_civic(
+            question=question,
+            apply_answer=partial(civic.apply_answer, self.engine),
+            on_failed=lambda q: desk.failed.update([(q.villager_id, q.subject, self.engine.state.clock.day)]),
+            clear_pending=lambda vid: self.engine.mark_pending_decision(vid, False),
+            is_paused=lambda: self.engine.state.clock.paused,
+            current_tick=lambda: self.engine.state.clock.tick,
+            on_applied=self._on_async_decision_applied,
+        )
+        if submitted:
+            desk.asked(clock.tick)
+        else:
+            self.engine.mark_pending_decision(villager.id, False)
+        return submitted
 
     def _on_async_decision_applied(self, event: WorldEvent) -> None:
         self.engine.update_inference_metrics(self.inference.get_metrics())
@@ -215,16 +275,17 @@ class AppRuntime:
             "clock": state.clock.model_dump(),
             "environment": state.environment.model_dump(),
             "politics": state.politics.model_dump(),
+            "society": state.society.model_dump(),
             "market_prices": state.market_prices,
             "villagers": [v.model_dump() for v in state.villagers],
             "global_resources": state.global_resources,
+            "animals": [a.model_dump() for a in state.animals],
             "resource_nodes": [n.model_dump() for n in state.world_map.resource_nodes],
             "new_events": [e.model_dump() for e in new_events],
             "inference_metrics": state.inference_metrics.model_dump(),
         }
-        current_zone_count = len(state.world_map.zones)
-        if current_zone_count != self._last_zone_count:
-            self._last_zone_count = current_zone_count
+        if state.world_map.revision != self._last_map_revision:
+            self._last_map_revision = state.world_map.revision
             map_dump = state.world_map.model_dump()
             payload["world_map"] = map_dump
             payload["map"] = map_dump
@@ -295,8 +356,9 @@ class AppRuntime:
             }
         elif normalized == "reset_world":
             self.inference.notify_world_reset()
+            self.civic_desk = civic.CivicDesk()
             state = self.engine.reset_world(seed=seed)
-            self._last_zone_count = len(state.world_map.zones)
+            self._last_map_revision = state.world_map.revision
             self.engine.update_inference_metrics(self.inference.get_metrics())
             result = {
                 "action": "reset_world",
@@ -327,12 +389,13 @@ class AppRuntime:
 
     async def load_save(self, save_id: str) -> WorldState | None:
         self.inference.notify_world_reset()
+        self.civic_desk = civic.CivicDesk()
         loaded = self.save_manager.load_save(save_id)
         if not loaded:
             return None
 
         state = self.engine.reload_from_repository()
-        self._last_zone_count = len(state.world_map.zones)
+        self._last_map_revision = state.world_map.revision
         loaded_mode = state.inference_metrics.mode
         if loaded_mode in ("ollama", "demo"):
             self.inference.set_mode(loaded_mode)

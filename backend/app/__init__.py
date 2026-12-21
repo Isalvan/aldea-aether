@@ -1,1 +1,1 @@
-"""Mundo de IA — paquete principal del backend."""
+"""Aldea Aether — paquete principal del backend."""

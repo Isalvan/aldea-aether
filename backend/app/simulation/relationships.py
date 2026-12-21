@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 from app.schemas import ActiveAction, Relationship, Villager, WorldEvent
+from app.simulation import gossip
 from app.simulation.limits import _clamp
 
 if TYPE_CHECKING:
@@ -180,7 +182,7 @@ def complete_conversation(
     desc = f"{villager.name} conversó con {target.name}{group_label}: «{speech}»"
     for pid in participants:
         engine._add_memory(pid, participants, 6, desc)
-    return engine._record_event(
+    event = engine._record_event(
         "conversation",
         villager.id,
         target.id,
@@ -188,6 +190,72 @@ def complete_conversation(
         speech=speech,
         metadata=turn_meta,
     )
+    gossip.share(engine, villager, target)
+    return event
+
+
+# ----------------------------------------------------------------------
+# Parejas
+# ----------------------------------------------------------------------
+
+COURT_AFFINITY = 35.0
+COURT_TRUST = 25.0
+COURT_WAIT_DAYS = 3
+
+
+def court_problem(engine: SimulationEngine, suitor: Villager, other: Villager) -> str | None:
+    """Por qué no puede declararse ahora, o None si puede."""
+    if suitor.partner_id is not None:
+        return "Ya tengo pareja."
+    if other.partner_id is not None:
+        return f"{other.name} ya tiene pareja."
+    since = engine.state.clock.tick - COURT_WAIT_DAYS * 24 * 60 // engine.settings.minutes_per_tick
+    if any(
+        m.tick > since and (m.origin_id or "").startswith(f"court-no:{other.id}:")
+        for m in engine.memories.get(suitor.id, [])
+    ):
+        return f"{other.name} me dijo que no hace poco; esperaré."
+    return None
+
+
+def would_accept(engine: SimulationEngine, chosen: Villager, suitor: Villager) -> bool:
+    rel = engine.relationships.get((chosen.id, suitor.id))
+    return rel is not None and rel.affinity >= COURT_AFFINITY and rel.trust >= COURT_TRUST
+
+
+def make_couple(engine: SimulationEngine, a: Villager, b: Villager) -> None:
+    for one, other in ((a, b), (b, a)):
+        one.partner_id = other.id
+        one.partner_since_day = engine.state.clock.day
+        one.mood = round(_clamp(one.mood + 15.0), 2)
+        adjust(engine, one.id, other.id, 12.0, 10.0, "Son pareja.")
+
+
+def end_couple(engine: SimulationEngine, a: Villager, b: Villager) -> None:
+    for one, other in ((a, b), (b, a)):
+        one.partner_id = one.partner_since_day = None
+        one.mood = round(_clamp(one.mood - 10.0), 2)
+        one.needs_reflection = True
+        adjust(engine, one.id, other.id, -6.0, -4.0, "Fueron pareja.")
+
+
+def check_couples(engine: SimulationEngine) -> None:
+    """Una pareja en la que alguien ya no soporta al otro se rompe sola."""
+    for villager in engine.state.villagers:
+        partner = engine.get_villager(villager.partner_id) if villager.partner_id else None
+        if partner is None:
+            continue
+        rel = engine.relationships.get((villager.id, partner.id))
+        if rel is None or rel.affinity >= -10:
+            continue
+        end_couple(engine, villager, partner)
+        desc = f"{villager.name} y {partner.name} ya no son pareja."
+        ev = engine._record_event(
+            "social", villager.id, partner.id, desc,
+            metadata={"primitive": "break_up", "ok": True},
+        )
+        for owner in (villager, partner):
+            engine._add_memory(owner.id, [villager.id, partner.id], 9, desc, origin_id=ev.id)
 
 
 def update_pair(
@@ -216,3 +284,54 @@ def update_pair(
     engine.relationships[(a.id, b.id)] = rel_ab
     engine.relationships[(b.id, a.id)] = rel_ba
     return rel_ab, rel_ba
+
+
+def _vocative(engine: SimulationEngine, speech: str) -> tuple[re.Match[str], Villager] | None:
+    """A quién se dirige una frase que empieza por «Sofía, …» u «Hola, Sofía…»."""
+    match = re.match(r"\W*(?:(?:hola|oye|buenos días|buenas)\W+)?(\w+)(?=\s*[,:!.…])", speech, re.I)
+    if match is None:
+        return None
+    word = match.group(1).lower()
+    person = next(
+        (v for v in engine.state.villagers if v.name.split()[0].lower() == word), None
+    )
+    return (match, person) if person else None
+
+
+def addressee(engine: SimulationEngine, speaker: Villager, speech: str | None) -> Villager | None:
+    """El vecino al que nombra la frase, si anda lo bastante cerca para hablarle."""
+    found = _vocative(engine, speech or "")
+    if found is None or found[1].id == speaker.id:
+        return None
+    return found[1] if speaker.position.distance_to(found[1].position) <= 15 else None
+
+
+def address_to(engine: SimulationEngine, target: Villager, speech: str) -> str:
+    """Si la frase llama por su nombre a otro, la dirige a quien va a oírla."""
+    found = _vocative(engine, speech)
+    if found is None or found[1].id == target.id:
+        return speech
+    start, end = found[0].span(1)
+    return speech[:start] + target.name.split()[0] + speech[end:]
+
+
+def adjust(
+    engine: SimulationEngine,
+    villager_id: str,
+    target_id: str,
+    affinity_delta: float,
+    trust_delta: float,
+    summary: str | None = None,
+) -> Relationship:
+    """Cambia lo que uno siente por otro sin suponer que es recíproco."""
+    rel = engine.relationships.get((villager_id, target_id)) or Relationship(
+        villager_id=villager_id, target_id=target_id
+    )
+    rel.affinity = round(_clamp(rel.affinity + affinity_delta, -100.0, 100.0), 2)
+    rel.trust = round(_clamp(rel.trust + trust_delta, -100.0, 100.0), 2)
+    if summary:
+        rel.summary = summary
+        rel.interactions_count += 1
+        rel.last_interaction_tick = engine.state.clock.tick
+    engine.relationships[(villager_id, target_id)] = rel
+    return rel

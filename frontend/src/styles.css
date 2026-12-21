@@ -330,7 +330,9 @@ button, select { -webkit-tap-highlight-color: transparent; }
   border-radius: 2px;
   background: var(--accent-green);
 }
-.legend span:last-child::before { background: var(--accent-red); }
+.legend .tension::before { background: var(--accent-red); }
+.legend .partner { color: #ff9ac8; }
+.legend .partner::before { display: none; }
 
 .map-clock {
   top: var(--inset);
@@ -934,6 +936,34 @@ button, select { -webkit-tap-highlight-color: transparent; }
 .event-item.type-system {
   border-left-color: var(--accent-green);
 }
+
+/* Vida, peleas, fauna y parejas */
+.event-item.kind-fight, .event-item.kind-beast, .event-item.kind-fall { border-left-color: var(--accent-red); }
+.event-item.kind-beast { border-left-style: dashed; }
+.event-item.kind-fall { background: var(--accent-red-soft); border-left-style: double; border-left-width: 5px; }
+.event-item.kind-fauna { border-left-color: var(--accent-green); }
+.event-item.kind-love { border-left-color: #ff7ab6; }
+.event-badge { display: inline-flex; align-items: center; gap: 4px; }
+.hurt-mark { display: inline-block; margin-left: 5px; vertical-align: -2px; color: var(--accent-red); }
+.partner-line { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.partner-line svg { flex: none; color: #ff9ac8; }
+.rel-bond { display: flex; flex: none; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-secondary); }
+.recovery-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--accent-red-soft);
+  border: 1px solid var(--accent-red);
+  font-size: 12.5px;
+}
+.recovery-notice svg { flex: none; color: var(--accent-red); }
+.recovery-notice strong, .recovery-notice span { display: block; }
+.fauna-card { margin-bottom: 10px; padding: 10px 12px; }
+.fauna-list { display: flex; flex-wrap: wrap; gap: 5px; list-style: none; margin: 0; padding: 0; }
+.fauna-list li { gap: 5px; }
+.animal-icon { height: 18px; width: auto; image-rendering: pixelated; }
 
 .event-header {
   display: flex;
@@ -1558,6 +1588,8 @@ button, select { -webkit-tap-highlight-color: transparent; }
 }
 
 .access-dialog {
+  /* La barra superior no parte líneas; aquí sí hace falta */
+  white-space: normal;
   margin: auto;
   width: min(390px, 92vw);
   background: var(--bg-panel);
@@ -1567,7 +1599,7 @@ button, select { -webkit-tap-highlight-color: transparent; }
   padding: 22px;
 }
 .access-dialog::backdrop { background: rgb(7 9 18 / 75%); }
-.access-dialog form { display: grid; gap: 16px; }
+.access-dialog form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .access-dialog p { color: var(--text-secondary); font-size: 14px; }
 .access-dialog [role=alert] { color: var(--accent-red); }
 .access-dialog input { display: block; width: 100%; margin-top: 6px; }
@@ -1576,4 +1608,94 @@ button, select { -webkit-tap-highlight-color: transparent; }
   .world-actions:has(.admin-btn) .model-state span { display: none; }
   .world-actions:has(.admin-btn) button:not(.model-state) { width: 32px; }
   .top-bar:not(:has(.admin-btn)) .brand { max-width: calc(100% - 115px); }
+}
+
+/* Vida interior y sociedad */
+.card-title-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.card-empty,
+.opinion-text {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.goal-title {
+  font-size: 13.5px;
+  color: var(--text-primary);
+}
+
+.goal-reason {
+  margin: 0;
+  font-size: 12px;
+  font-style: italic;
+  color: var(--text-secondary);
+}
+
+.goal-idea {
+  display: grid;
+  gap: 5px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+
+.plan-steps {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.plan-step {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.plan-step svg {
+  flex: none;
+  transform: translateY(1px);
+}
+
+.plan-step.done svg { color: #76d9a3; }
+.plan-step.failed svg { color: #ff8b89; }
+.plan-step.failed span { text-decoration: line-through; }
+
+.plan-step.current {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.plan-step.current svg {
+  color: var(--accent-amber);
+  fill: currentColor;
+}
+
+.past-goals {
+  display: grid;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.past-goals > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tag.refusal { color: #ff8b89; }
+
+.memory-meta strong { color: var(--text-primary); }
+
+.rel-row .rel-score {
+  flex: none;
+  white-space: nowrap;
 }

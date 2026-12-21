@@ -1,4 +1,4 @@
-# Mundo de IA — instrucciones para agentes de desarrollo
+# Aldea Aether — instrucciones para agentes de desarrollo
 
 ## 1. Visión del proyecto
 
@@ -156,6 +156,22 @@ SQLite debe almacenar el estado del mundo, los habitantes, las relaciones, los i
 Los recuerdos deben tener propietario, fecha, participantes, importancia y descripción del hecho. Recuperar un número limitado de recuerdos por relevancia, participantes y actualidad. Mantener el historial persistente y resumirlo progresivamente cuando resulte necesario para controlar el tamaño de las solicitudes.
 
 Registrar las conversaciones y las consecuencias de las acciones como sucesos del mundo. Evitar la repetición de recuerdos y efectos cuando se reintenta una operación. La información privada de cada habitante debe preservarse en el contexto de decisión.
+
+### Autonomía: decisiones de arquitectura
+
+- Las metas (`planning.py`), las ideas inventadas (`improvise.py`) y las acciones sociales (`primitives.py`) comparten un mismo formato, `PlanStep`. Una capacidad nueva se añade como pieza y queda disponible para las tres.
+- El modelo propone; el motor valida requisitos, cobra el coste y conserva bienes y monedas. Los rasgos con poder político no pueden obtenerse desde una reflexión.
+- Hambre, sueño y pasos de un plan en marcha se resuelven sin inferencia (`attend_body`, `advance_plan`). `InferenceService.has_room` limita la cola según latencia y velocidad: sin ese límite, con `qwen3:4b-instruct` (unos 2 s por decisión) las respuestas caducaban y los habitantes se quedaban sin comer.
+- La reflexión por reglas se aplica al momento y el modelo la enriquece después; la respuesta se descarta si hubo pausa o reinicio.
+- Las normas son leyes con una regla (`NormRule`): causa, efecto, cantidad y alcance. Sin testigos no hay consecuencias.
+- Un solo buscador de recuerdos filtra por propietario. Los recuerdos privados nunca se convierten en rumor.
+- El pueblo se amplía talando (`forestry.py`, mapa de 72×54): máximo 6 árboles al día, nunca menos de la mitad del bosque inicial ni las 3 filas del borde, sea cual sea el origen de la decisión. Las casillas taladas se guardan en `WorldMap.cleared`; una partida de 48×36 se ensancha una vez al cargarla. Demoler sin ser alcalde ni tener ley (`demolish_id`) es vandalismo y solo pesa con testigos.
+- Votos, propuestas, candidaturas, peleas, robos, parejas y grupos nunca los decide una regla con el modelo activo (`engine.llm_active`, `SERIOUS_STEPS`). `civic.py` pregunta lo político aparte. No se insinúa el voto: la pregunta compara dos aldeas porque «a favor/en contra» daba siempre que sí con `qwen3:4b-instruct`. Al tocarla, medir el reparto con el modelo real.
+- `society.proposal_problem` es el único filtro del tablón: sin duplicados, y una norma con la misma causa y ámbito es una reforma que sustituye a la vigente.
+- Nadie muere (`combat.py`): a 0 de vida son 24 h en casa y las monedas van al fondo común. Peleas y fauna usan generadores de azar propios. Las reacciones ante animales (huir, defenderse, acudir a ayudar) sí van por reglas, porque no pueden esperar a la cola.
+- La despensa se rellena por reglas antes de tener hambre (`autonomy.restock`). Sin eso había escasez casi la mitad del tiempo aunque los huertos estuvieran llenos.
+- El chat del pueblo (`guide.py`) es de solo lectura y exige administrador, porque consume inferencia.
+- El modo demo ejercita todo lo anterior sin GPU, pero no revela problemas de cola o repetición: probar también con el modelo real.
 
 ## 8. Experiencia web
 

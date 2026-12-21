@@ -4,20 +4,25 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
 from app.config import Settings
 from app.inference.prompt import (
+    build_civic_messages,
     build_daily_summary_messages,
     build_decision_messages,
     build_interview_messages,
+    build_reflection_messages,
+    civic_schema,
     clean_interview_answer,
+    parse_civic_response,
     parse_daily_summary_response,
     parse_llm_decision,
+    parse_reflection_response,
 )
-from app.schemas import DecisionRequestContext, DecisionSource, LLMDecision
+from app.schemas import CivicQuestion, DecisionRequestContext, DecisionSource, LLMDecision
 
 
 @dataclass(slots=True)
@@ -32,6 +37,8 @@ class InferenceResult:
     error: str | None = None
     timed_out: bool = False
     ollama_available: bool | None = None
+    # Contenido validado de respuestas que no son una decisión
+    payload: dict[str, Any] | None = None
 
 
 @runtime_checkable
@@ -137,7 +144,8 @@ class OllamaInferenceProvider:
             "format": "json",
             "options": {
                 "num_ctx": self.num_ctx,
-                "num_predict": self.num_predict,
+                # Una idea inventada trae sus pasos y no cabe en una respuesta corta
+                "num_predict": max(self.num_predict, 320),
                 "temperature": 0.6,
             },
         }
@@ -255,6 +263,90 @@ class OllamaInferenceProvider:
             return cleaned or None
         except Exception:
             return None
+
+    async def answer_guide(self, messages: list[dict[str, str]]) -> str | None:
+        """Contesta una pregunta del chat de la guía con los hechos ya preparados."""
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "options": {
+                "num_ctx": self.num_ctx,
+                "num_predict": max(self.num_predict, 260),
+                "temperature": 0.3,
+            },
+        }
+        try:
+            response = await self._client.post("/api/chat", json=payload)
+            response.raise_for_status()
+            message = response.json().get("message") or {}
+            return str(message.get("content") or "") or None
+        except Exception:
+            return None
+
+    async def civic(self, question: CivicQuestion) -> InferenceResult:
+        """Voto, candidatura o norma: una sola pregunta con respuesta cerrada y barata."""
+        started = time.perf_counter()
+        payload = {
+            "model": self.model,
+            "messages": build_civic_messages(question),
+            "stream": False,
+            "think": False,
+            "format": civic_schema(question),
+            # El mismo num_ctx que las demás: cambiarlo obliga a recargar el modelo
+            "options": {"num_ctx": self.num_ctx, "num_predict": 200, "temperature": 0.7},
+        }
+        result = InferenceResult()
+        try:
+            response = await self._client.post("/api/chat", json=payload)
+            response.raise_for_status()
+            body = response.json()
+            result.ollama_available = True
+            result.prompt_tokens = int(body.get("prompt_eval_count") or 0)
+            result.completion_tokens = int(body.get("eval_count") or 0)
+            message = body.get("message") or {}
+            result.payload = parse_civic_response(str(message.get("content") or ""), question)
+        except httpx.TimeoutException as exc:
+            result.error, result.timed_out = f"Timeout en la consulta cívica: {exc}", True
+        except httpx.ConnectError as exc:
+            result.error, result.ollama_available = f"Ollama no disponible: {exc}", False
+        except (httpx.HTTPError, ValueError) as exc:
+            result.error = f"Consulta cívica no válida: {exc}"
+        result.latency_ms = (time.perf_counter() - started) * 1000.0
+        return result
+
+    async def reflect(self, context: dict[str, Any]) -> InferenceResult:
+        """Pide al modelo una reflexión: opiniones y una meta propia con sus pasos."""
+        started = time.perf_counter()
+        payload = {
+            "model": self.model,
+            "messages": build_reflection_messages(context),
+            "stream": False,
+            "think": False,
+            "format": "json",
+            "options": {
+                "num_ctx": self.num_ctx,
+                "num_predict": max(self.num_predict, 800),
+                "temperature": 0.8,
+            },
+        }
+        result = InferenceResult()
+        try:
+            response = await self._client.post("/api/chat", json=payload)
+            response.raise_for_status()
+            body = response.json()
+            result.ollama_available = True
+            result.prompt_tokens = int(body.get("prompt_eval_count") or 0)
+            result.completion_tokens = int(body.get("eval_count") or 0)
+            message = body.get("message") or {}
+            result.payload = parse_reflection_response(str(message.get("content") or ""))
+        except httpx.TimeoutException as exc:
+            result.error, result.timed_out = f"Timeout en la reflexión: {exc}", True
+        except (httpx.HTTPError, ValueError) as exc:
+            result.error = f"Reflexión no válida: {exc}"
+        result.latency_ms = (time.perf_counter() - started) * 1000.0
+        return result
 
     async def close(self) -> None:
         if self._owns_client:

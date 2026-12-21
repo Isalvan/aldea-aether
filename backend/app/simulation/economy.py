@@ -19,6 +19,14 @@ RESOURCE_NAMES = {
 }
 
 
+def harvest_size(villager: Villager, resource: str) -> int:
+    """Unidades por viaje. La comida cunde más: cada vecino gasta unas cinco al día."""
+    size = 4 if resource == "food" else 2
+    if resource == "food" and villager.role == "Agricultora":
+        size += 1
+    return size + (1 if villager.inventory.get("tools", 0) >= 1 else 0)
+
+
 def complete_trade(
     engine: SimulationEngine, villager: Villager, act: ActiveAction
 ) -> WorldEvent | None:

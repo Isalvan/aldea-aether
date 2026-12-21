@@ -1,19 +1,24 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-  Activity, Apple, ArrowLeft, ArrowLeftRight, ChevronRight, Coins, Compass, Crosshair, Crown,
-  Footprints, Hammer, Heart, HeartPulse, Hourglass, Landmark, Megaphone, MessageSquare, Moon,
+  Axe, Pickaxe, Activity, Apple, ArrowLeft, ArrowLeftRight, Bandage, Bed, ChevronRight, HeartCrack, Swords, Coins, Compass, Crosshair, Crown,
+  Eye, Flag, Footprints, Gift, GraduationCap, Hammer, Hand, Handshake, HandHelping, Lightbulb, Heart, HeartPulse, Hourglass, Landmark, Megaphone, MessageSquare, Moon,
   ScrollText, Send, Smile, Sparkles, Sprout, Target, UsersRound, Utensils, Vote, Zap,
 } from 'lucide-react';
 import { useAdmin, worldApi } from '../api/client';
 import { drawVillager, paletteForVillager } from '../world/pixelArt';
+import { FaunaCard } from './FaunaCard';
+import { InnerLifeCards } from './InnerLifeCards';
 import { ResourceIcon } from './ResourceIcon';
 import {
   ACTION_LABELS,
   DECISION_SOURCE_LABELS,
+  MEMORY_KIND_LABELS,
   RESOURCE_LABELS,
+  type Animal,
   type InterviewResponse,
   type PoliticsState,
   type ResourceType,
+  type SocietyState,
   type Villager,
   type VillagerDetail,
 } from '../types/world';
@@ -23,8 +28,14 @@ interface VillagerPanelProps {
   selectedVillagerId: string | null;
   followSelected: boolean;
   politics?: PoliticsState;
+  society?: SocietyState;
+  animals?: Animal[];
+  /** Tick actual, para contar lo que falta de una recuperación. */
+  tick: number;
   detail: VillagerDetail | null;
   detailLoading: boolean;
+  detailError: boolean;
+  onRetryDetail: () => void;
   onSelectVillager: (villagerId: string | null) => void;
   onFocusVillager: (villagerId: string) => void;
   onToggleFollow: () => void;
@@ -53,7 +64,30 @@ const activityIcons: Record<string, typeof Hammer> = {
   walk: Footprints, eat: Utensils, sleep: Moon, work: Hammer, gather: Sprout,
   talk: MessageSquare, trade: ArrowLeftRight, wait: Hourglass, build: Hammer,
   run_for_mayor: Megaphone, vote: Vote, propose_law: ScrollText, decree: Landmark,
+  give: Gift, ask: HandHelping, promise: Handshake, take: Hand, teach: GraduationCap,
+  follow: Eye, refuse: Hand, found_group: Flag, join_group: Flag, leave_group: Flag,
+  invent: Lightbulb,
+  attack: Swords, hunt: Crosshair, heal: Bandage, court: Heart, break_up: HeartCrack,
+  fell_tree: Axe, demolish: Pickaxe,
 };
+
+// El motor avanza 5 minutos simulados por tick (minutes_per_tick); el estado no lo envía.
+const MINUTES_PER_TICK = 5;
+
+function remainingText(ticks: number): string {
+  const minutes = ticks * MINUTES_PER_TICK;
+  const hours = Math.floor(minutes / 60);
+  if (hours === 0) return `${minutes} min simulados`;
+  return `${hours} h${minutes % 60 ? ` ${minutes % 60} min` : ''} simuladas`;
+}
+
+function bondLabel(affinity: number, partner: boolean): string {
+  if (partner) return 'Pareja';
+  if (affinity >= 35) return 'Amistad';
+  if (affinity > -15) return 'Conocidos';
+  if (affinity > -50) return 'Tensión';
+  return 'Enemistad';
+}
 
 const needs = [
   { key: 'hunger', label: 'Saciedad', icon: Apple },
@@ -78,8 +112,13 @@ export function VillagerPanel({
   selectedVillagerId,
   followSelected,
   politics,
+  society,
+  animals,
+  tick,
   detail,
   detailLoading,
+  detailError,
+  onRetryDetail,
   onSelectVillager,
   onFocusVillager,
   onToggleFollow,
@@ -114,6 +153,7 @@ export function VillagerPanel({
             </button>
           </div>
         </div>
+        <FaunaCard animals={animals ?? []} />
         <div className="villager-roster">
           {villagers.map(v => {
             const action = v.current_action?.action ?? (v.active_conversation_with ? 'talk' : null);
@@ -129,6 +169,15 @@ export function VillagerPanel({
                     {v.name}
                     {politics?.mayor_id === v.id && (
                       <Crown size={13} color="#ffca62" style={{ marginLeft: 5, verticalAlign: '-2px' }} />
+                    )}
+                    {v.recovering_until_tick != null ? (
+                      <span className="hurt-mark" title="Recuperándose en casa">
+                        <Bed size={13} role="img" aria-label="Recuperándose en casa" />
+                      </span>
+                    ) : (v.health ?? 100) < 100 && (
+                      <span className="hurt-mark" title={`Vida ${Math.round(v.health ?? 100)} de 100`}>
+                        <Bandage size={13} role="img" aria-label="Con heridas" />
+                      </span>
                     )}
                   </strong>
                   <span>{v.role}</span>
@@ -167,6 +216,10 @@ export function VillagerPanel({
   const memories = activeDetail?.memories ?? [];
   const isMayor = politics?.mayor_id === selected.id;
   const villagerHistory = interviewLogs[selected.id] ?? [];
+  const health = selected.health ?? 100;
+  const recoveryTicks = selected.recovering_until_tick != null
+    ? selected.recovering_until_tick - tick : 0;
+  const partner = selected.partner_id ? villagerById.get(selected.partner_id) : null;
 
   const handleInterviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -262,6 +315,19 @@ export function VillagerPanel({
           ))}
         </div>
 
+        {partner && (
+          <div className="partner-line">
+            <Heart size={13} aria-hidden />
+            <span>
+              Pareja de{' '}
+              <button type="button" className="link-btn" onClick={() => onSelectVillager(partner.id)}>
+                {partner.name}
+              </button>
+              {selected.partner_since_day != null && ` desde el día ${selected.partner_since_day}`}
+            </span>
+          </div>
+        )}
+
         <p className="backstory">
           {selected.backstory}
         </p>
@@ -318,13 +384,35 @@ export function VillagerPanel({
 
       )}
 
+      {recoveryTicks > 0 && (
+        <div className="recovery-notice">
+          <Bed size={18} aria-hidden />
+          <div>
+            <strong>Recuperándose en casa</strong>
+            <span>Faltan {remainingText(recoveryTicks)}.</span>
+          </div>
+        </div>
+      )}
+
       {/* Necesidades y Ánimo */}
       <div className="card">
         <div className="card-title">
-          <span>Necesidades y ánimo</span>
+          <span>Vida, necesidades y ánimo</span>
           <span>De 0 a 100</span>
         </div>
         <div className="needs-list">
+          <div className="need-row">
+            <div className="need-label-row">
+              <span><HeartPulse size={14} />Vida{health < 30 ? ' (grave)' : health < 100 ? ' (con heridas)' : ''}</span>
+              <span style={{ fontFamily: 'var(--font-mono)' }}>{Math.round(health)}%</span>
+            </div>
+            <div className="need-track">
+              <div
+                className="need-fill"
+                style={{ width: `${Math.max(0, Math.min(100, health))}%`, backgroundColor: needColor(health) }}
+              />
+            </div>
+          </div>
           {needs.map(({ key, label, icon: Icon }) => (
             <div key={key} className="need-row">
               <div className="need-label-row">
@@ -420,6 +508,9 @@ export function VillagerPanel({
         )}
       </div>
 
+      <InnerLifeCards villager={selected} villagers={villagers} society={society}
+        onSelectVillager={onSelectVillager} />
+
       {/* Inventario y Monedas */}
       <div className="card">
         <div className="card-title">
@@ -454,18 +545,29 @@ export function VillagerPanel({
         )}
       </div>
 
+      {detailError && (
+        <div className="modal-feedback err" role="alert">
+          {activeDetail
+            ? 'No se pudieron actualizar las relaciones y los recuerdos. Se muestran los últimos datos recibidos. '
+            : 'No se pudieron cargar las relaciones y los recuerdos. '}
+          <button type="button" className="link-btn" disabled={detailLoading} onClick={onRetryDetail}>
+            Reintentar
+          </button>
+        </div>
+      )}
+
       {/* Relaciones */}
       <div className="card">
         <div className="card-title">
           <span>
             <Heart size={12} style={{ verticalAlign: '-1px', marginRight: 4 }} />
-            Relaciones ({relationships.length})
+            Relaciones{activeDetail && ` (${relationships.length})`}
           </span>
           {detailLoading && <span>Actualizando...</span>}
         </div>
         {relationships.length === 0 ? (
           <div style={{ color: 'var(--text-muted)', fontSize: '12px' }}>
-            Aún no hay vínculos destacados.
+            {activeDetail ? 'Aún no hay vínculos destacados.' : detailError ? 'No disponibles.' : 'Cargando...'}
           </div>
         ) : (
           <div className="rel-list">
@@ -492,8 +594,11 @@ export function VillagerPanel({
                       </div>
                     )}
                   </div>
-                  <span className={relationClass(rel.affinity)}>
-                    {rel.affinity >= 0 ? `+${Math.round(rel.affinity)}` : Math.round(rel.affinity)}
+                  <span className="rel-bond">
+                    <span>{bondLabel(rel.affinity, rel.target_id === selected.partner_id)}</span>
+                    <span className={relationClass(rel.affinity)}>
+                      {rel.affinity >= 0 ? `+${Math.round(rel.affinity)}` : Math.round(rel.affinity)}
+                    </span>
                   </span>
                 </div>
               );
@@ -505,11 +610,11 @@ export function VillagerPanel({
       {/* Recuerdos */}
       <div className="card">
         <div className="card-title">
-          <span>Recuerdos visibles ({memories.length})</span>
+          <span>Recuerdos visibles{activeDetail && ` (${memories.length})`}</span>
         </div>
         {memories.length === 0 ? (
           <div style={{ color: 'var(--text-muted)', fontSize: '12px' }}>
-            Sin recuerdos registrados todavía.
+            {activeDetail ? 'Sin recuerdos registrados todavía.' : detailError ? 'No disponibles.' : 'Cargando...'}
           </div>
         ) : (
           <div className="memory-list">
@@ -519,7 +624,10 @@ export function VillagerPanel({
                   <span>
                     Día {mem.day} · {mem.time_str}
                   </span>
-                  <span>Importancia {mem.importance}/10</span>
+                  <span>
+                    {MEMORY_KIND_LABELS[mem.kind] && `${MEMORY_KIND_LABELS[mem.kind]} · `}
+                    Importancia {mem.importance}/10
+                  </span>
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--text-primary)' }}>
                   {mem.description}
