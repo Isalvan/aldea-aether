@@ -171,6 +171,7 @@ Registrar las conversaciones y las consecuencias de las acciones como sucesos de
 - Nadie muere (`combat.py`): a 0 de vida son 24 h en casa y las monedas van al fondo común. Peleas y fauna usan generadores de azar propios. Las reacciones ante animales (huir, defenderse, acudir a ayudar) sí van por reglas, porque no pueden esperar a la cola.
 - La despensa se rellena por reglas antes de tener hambre (`autonomy.restock`). Sin eso había escasez casi la mitad del tiempo aunque los huertos estuvieran llenos.
 - El chat del pueblo (`guide.py`) es de solo lectura y exige administrador, porque consume inferencia.
+- `tick_update` solo lleva lo que cambió desde la última difusión (`runtime._delta`); el snapshot iguala antes la base para que nadie se quede con un valor viejo. `broadcast` nunca espera a la red: cada cliente tiene su cola y, si se llena, recibe un snapshot. Ensayo local: 3 KB/s por espectador. Un campo nuevo del mundo que deba verse en vivo se añade a `_DELTA_FIELDS` y a `TickUpdatePayload`.
 - Despliegue público (`deploy/vps`): el mundo corre en el VPS y el PC presta Ollama por un túnel SSH hacia un socket Unix (`OLLAMA_SOCKET`) que solo lee el backend. Caddy publica una lista cerrada de rutas de lectura; una ruta pública nueva hay que añadirla a `aldea.caddy`, y nunca una de administración. `HISTORY_DAYS` limita la historia porque a 0,5 s por paso son unos 600 días de aldea por día real.
 - El modo demo ejercita todo lo anterior sin GPU, pero no revela problemas de cola o repetición: probar también con el modelo real.
 
