@@ -1,8 +1,10 @@
-# Aldea Aether en el VPS. Uso, desde esta carpeta: docker compose up -d --build
+# Aldea Aether en el VPS. Lo usa recibir.sh desde ~/aldea/vps; no viaja en el paquete.
 name: aldea
 services:
   aldea:
-    build: ../../backend
+    build:
+      context: ${ALDEA_HOME:?}/codigo/backend
+      labels: [es.aetherhub.app=aldea]
     image: aldea-aether
     restart: unless-stopped
     stop_grace_period: 30s # guarda la partida al apagar

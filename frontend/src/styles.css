@@ -183,7 +183,7 @@ button {
   transition: background .16s, color .16s, box-shadow .16s;
 }
 
-.world-actions button:last-child { padding: 0; width: 36px; }
+.world-actions button:last-child:not(.model-state) { padding: 0; width: 36px; }
 .world-actions .admin-btn {
   color: var(--accent-amber);
   background: #372f2b;
