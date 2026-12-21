@@ -1,22 +1,31 @@
 # Añadir al Caddyfile del VPS. Solo deja mirar: lo que no está en la lista responde 404.
 aldea.aetherhub.es {
-	root * /srv/sites/aldea
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
 
 	@mirar {
 		method GET HEAD
 		path /api/health /api/world /api/villagers/* /api/events /api/metrics /api/summaries /api/summaries/*
 	}
 	handle @mirar {
-		encode zstd gzip
 		reverse_proxy aldea:8000
 	}
 	handle /ws {
 		reverse_proxy aldea:8000
 	}
-	handle /api/* {
+	@cerrado path /api /api/* /docs* /redoc* /openapi.json /.*
+	handle @cerrado {
 		respond 404
 	}
 	handle {
-		import static_site
+		root * /srv/sites/aldea
+		try_files {path} /index.html
+		file_server
 	}
 }

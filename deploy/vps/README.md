@@ -22,14 +22,14 @@ El mundo vive en el VPS y no se apaga. Tu PC solo presta la IA: abre él la cone
    ```
 
 3. Desde el repositorio, publica con `deploy/vps/publicar.sh usuario@servidor` (en WSL, `SSH=ssh.exe` delante usa las claves de Windows).
-4. Añade [aldea.caddy](aldea.caddy) al Caddyfile, valídalo y recarga Caddy.
+4. Añade [aldea.caddy](aldea.caddy) al Caddyfile, valídalo con `caddy validate` y recarga Caddy. Si tiene `admin off`, no admite recargas: reinicia el contenedor.
 
 ## Prestar la IA
 
 En Windows, con Ollama abierto:
 
 ```powershell
-.\deploy\vps\tunel.ps1 usuario@servidor
+powershell -ExecutionPolicy Bypass -File .\deploy\vps\tunel.ps1 usuario@servidor
 ```
 
 Mientras la ventana siga abierta, la aldea piensa con tu PC. Ciérrala para jugar. Ollama no queda en internet: el túnel termina en un archivo que solo puede abrir tu usuario del VPS.

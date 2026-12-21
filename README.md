@@ -4,6 +4,8 @@
 
 [![CI](https://github.com/Isalvan/aldea-aether/actions/workflows/ci.yml/badge.svg)](https://github.com/Isalvan/aldea-aether/actions/workflows/ci.yml)
 
+**[Mírala en directo](https://aldea.aetherhub.es)**: esta aldea no se apaga nunca.
+
 **Python · FastAPI · WebSockets · SQLite · React · TypeScript · Phaser · Ollama**
 
 ![Anochece en la aldea: se encienden los faroles mientras los vecinos siguen con lo suyo](docs/media/aldea.gif)
