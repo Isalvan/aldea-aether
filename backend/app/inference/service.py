@@ -117,6 +117,9 @@ class InferenceService:
         self._last_health_check = now
         try:
             available = await self.provider.check_availability()
+            if not available and self._ollama_available:
+                # Un fallo suelto no significa que se haya ido
+                available = await self.provider.check_availability()
         except Exception as exc:  # pragma: no cover - defensa ante errores inesperados
             available = False
             self._last_error = str(exc)
@@ -356,7 +359,8 @@ class InferenceService:
         self._total_prompt_tokens += result.prompt_tokens
         self._total_completion_tokens += result.completion_tokens
 
-        if result.ollama_available is not None:
+        # Una espera agotada no demuestra que el modelo siga ahí
+        if result.ollama_available is not None and not result.timed_out:
             self._ollama_available = result.ollama_available
 
         if (result.decision or result.payload) is not None and result.error is None:

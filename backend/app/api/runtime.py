@@ -21,6 +21,7 @@ from app.schemas import (
     TickUpdatePayload,
     Villager,
     WSMessage,
+    WorldClock,
     WorldEvent,
     WorldState,
 )
@@ -28,6 +29,8 @@ from app.simulation import civic, planning
 from app.simulation.engine import SimulationEngine
 
 logger = logging.getLogger(__name__)
+
+AI_CHECK_SECONDS = 5.0
 
 # Claves de WorldState que viajan en tick_update cuando cambian (aparte, mapa y nodos)
 _DELTA_FIELDS = {
@@ -87,6 +90,7 @@ class AppRuntime:
             self.inference.set_mode(loaded_mode)
 
         self._loop_task: asyncio.Task[None] | None = None
+        self._watch_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
 
     async def startup(self) -> None:
@@ -100,10 +104,16 @@ class AppRuntime:
                 self._simulation_loop(),
                 name="aldea-aether-simulation-loop",
             )
+            if self.settings.pause_without_ai:
+                self._watch_task = asyncio.create_task(self._watch_ai(), name="aldea-aether-ia")
 
     async def shutdown(self) -> None:
         """Detiene el bucle, cancela inferencias pendientes, guarda en SQLite y cierra WS."""
         self._stop_event.set()
+        if self._watch_task is not None:
+            self._watch_task.cancel()
+            await asyncio.wait({self._watch_task})
+            self._watch_task = None
         if self._loop_task is not None and not self._loop_task.done():
             self._loop_task.cancel()
             try:
@@ -125,6 +135,7 @@ class AppRuntime:
     async def _simulation_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
+                await self.sync_ai_pause()
                 if self.engine.state.clock.paused:
                     await asyncio.sleep(0.25)
                     continue
@@ -142,6 +153,40 @@ class AppRuntime:
             except Exception:
                 logger.exception("Error inesperado en el bucle de simulación")
                 await asyncio.sleep(0.5)
+
+    async def _watch_ai(self) -> None:
+        """Pregunta al modelo aunque nadie lo use: un PC apagado de golpe no avisa."""
+        while True:
+            if self.inference.mode == "ollama":
+                await self.inference.check_ollama_availability(force=True)
+            await asyncio.sleep(AI_CHECK_SECONDS)
+
+    async def sync_ai_pause(self) -> None:
+        """Para el mundo cuando falta el modelo y lo reanuda cuando vuelve.
+
+        Una pausa puesta por el administrador no se toca.
+        """
+        clock = self.engine.state.clock
+        missing = (
+            self.settings.pause_without_ai
+            and self.inference.mode == "ollama"
+            and not self.inference.ollama_available
+        )
+        if missing and not clock.paused:
+            self.inference.notify_paused()
+            self.engine.pause(waiting_for_ai=True)
+        elif clock.waiting_for_ai and not missing:
+            self._resume()
+        else:
+            return
+        await self.broadcast_tick_update([])
+
+    def _resume(self) -> WorldClock:
+        # Limpiar flags de decisiones pendientes descartadas durante la pausa
+        for villager in self.engine.state.villagers:
+            if villager.pending_decision and not self.inference.has_pending(villager.id):
+                self.engine.mark_pending_decision(villager.id, False)
+        return self.engine.resume()
 
     async def run_tick(self) -> list[WorldEvent]:
         """Avanza un tick, despacha decisiones y difunde la actualización por WebSocket."""
@@ -367,11 +412,7 @@ class AppRuntime:
             clock = self.engine.pause()
             result: dict[str, Any] = {"action": "pause", "clock": clock.model_dump()}
         elif normalized == "resume":
-            # Limpiar flags de decisiones pendientes descartadas durante la pausa
-            for villager in self.engine.state.villagers:
-                if villager.pending_decision and not self.inference.has_pending(villager.id):
-                    self.engine.mark_pending_decision(villager.id, False)
-            clock = self.engine.resume()
+            clock = self._resume()
             result = {"action": "resume", "clock": clock.model_dump()}
         elif normalized == "set_speed":
             if speed is None:

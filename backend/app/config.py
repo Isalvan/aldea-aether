@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     ollama_max_concurrent: int = 1
     ollama_timeout_seconds: float = 30.0
     inference_mode: Literal["ollama", "demo"] = "ollama"
+    # Con el modo ollama, parar el mundo mientras el modelo no responda, en vez de usar reglas
+    pause_without_ai: bool = False
 
     def resolve_database_path(self) -> Path:
         path = Path(self.database_path)

@@ -20,7 +20,7 @@ export function MapHud({ world, controlBusy, onTogglePause, onSetSpeed }: MapHud
   const { clock, environment: env } = world;
   const Phase = phaseIcons[clock.day_phase];
   const Weather = env && weatherIcons[env.weather];
-  const toggleLabel = clock.paused ? 'Reanudar simulación' : 'Pausar simulación';
+  const toggleLabel = clock.waiting_for_ai ? 'En pausa hasta que vuelva la IA' : clock.paused ? 'Reanudar simulación' : 'Pausar simulación';
 
   return (
     <>
@@ -42,7 +42,7 @@ export function MapHud({ world, controlBusy, onTogglePause, onSetSpeed }: MapHud
         )}
       </div>
       {admin && <div className="playback map-chip" role="group" aria-label="Controles de simulación">
-        <button type="button" className="play-toggle" disabled={controlBusy}
+        <button type="button" className="play-toggle" disabled={controlBusy || clock.waiting_for_ai}
           aria-label={toggleLabel} title={toggleLabel} onClick={onTogglePause}>
           {clock.paused ? <Play fill="currentColor" size={18} /> : <Pause fill="currentColor" size={18} />}
         </button>
@@ -53,7 +53,12 @@ export function MapHud({ world, controlBusy, onTogglePause, onSetSpeed }: MapHud
           </button>
         ))}
       </div>}
-      {clock.paused && <div role="status" className="paused-flag">En pausa</div>}
+      {clock.paused && <div role="status" className={`paused-flag ${clock.waiting_for_ai ? 'waiting' : ''}`}>
+        {clock.waiting_for_ai ? <>
+          <strong>En pausa: la IA está apagada</strong>
+          <span>Los vecinos piensan con ella. Cuando vuelva, seguirán donde lo dejaron.</span>
+        </> : 'En pausa'}
+      </div>}
     </>
   );
 }

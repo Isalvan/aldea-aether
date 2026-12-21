@@ -275,13 +275,15 @@ class SimulationEngine:
             events=self.events,
         )
 
-    def pause(self) -> WorldClock:
+    def pause(self, waiting_for_ai: bool = False) -> WorldClock:
         self.state.clock.paused = True
+        self.state.clock.waiting_for_ai = waiting_for_ai
         self.save()
         return self.state.clock
 
     def resume(self) -> WorldClock:
         self.state.clock.paused = False
+        self.state.clock.waiting_for_ai = False
         self.save()
         return self.state.clock
 

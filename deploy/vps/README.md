@@ -9,7 +9,7 @@ flowchart LR
     T --> O[Ollama en tu PC]
 ```
 
-El mundo vive en el VPS y no se apaga. Tu PC solo presta la IA: abre él la conexión, así que no hay que tocar el router. Sin túnel, los vecinos siguen con reglas; lo serio, como votar, espera a que vuelva la IA.
+El mundo vive en el VPS. Tu PC solo presta la IA: abre él la conexión, así que no hay que tocar el router. Sin túnel, la aldea se pausa, lo explica en pantalla y sigue sola cuando vuelve la IA. Con `PAUSE_WITHOUT_AI=false` seguiría con reglas.
 
 ## La primera vez
 

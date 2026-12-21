@@ -543,6 +543,8 @@ export interface WorldClock {
   time_str: string;
   day_phase: DayPhase;
   paused: boolean;
+  /** En pausa porque falta el modelo; sigue sola cuando vuelve. */
+  waiting_for_ai: boolean;
   speed: number;
 }
 
