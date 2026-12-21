@@ -154,6 +154,8 @@ export type WSConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'o
 export interface WorldSocketHandlers {
   onMessage: (msg: WSMessage) => void;
   onStatusChange: (status: WSConnectionState) => void;
+  /** El servidor no admite más espectadores. */
+  onFull: (full: boolean) => void;
 }
 
 /**
@@ -199,16 +201,19 @@ export class WorldSocketClient {
     try {
       const ws = new WebSocket(getWebSocketUrl());
       this.ws = ws;
-
-      ws.onopen = () => {
-        this.attempts = 0;
-        this.handlers.onStatusChange('connected');
-      };
+      // Se da por conectado con el primer mensaje: una aldea llena abre y cierra sin enviar nada
+      let live = false;
 
       ws.onmessage = (event) => {
         try {
           const parsed = JSON.parse(String(event.data)) as WSMessage;
           if (parsed && typeof parsed.type === 'string') {
+            if (!live) {
+              live = true;
+              this.attempts = 0;
+              this.handlers.onFull(false);
+              this.handlers.onStatusChange('connected');
+            }
             this.handlers.onMessage(parsed);
           }
         } catch {
@@ -220,20 +225,23 @@ export class WorldSocketClient {
         // El cierre activará el reintento
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         this.ws = null;
         if (this.closedByUser) return;
-        this.scheduleReconnect();
+        const full = event.code === 1013;
+        this.handlers.onFull(full);
+        this.scheduleReconnect(full ? 30000 : undefined);
       };
     } catch {
       this.scheduleReconnect();
     }
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(fixedDelayMs?: number): void {
     this.attempts += 1;
     this.handlers.onStatusChange('reconnecting');
-    const delayMs = Math.min(8000, 600 * Math.pow(1.6, Math.min(this.attempts, 6)));
+    const delayMs =
+      fixedDelayMs ?? Math.min(8000, 600 * Math.pow(1.6, Math.min(this.attempts, 6)));
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.openSocket();

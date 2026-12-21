@@ -451,11 +451,22 @@ def test_demolishing_releases_whoever_was_going_there(engine: SimulationEngine) 
 
 
 async def _broadcasts(tmp_path: Path) -> list[bool]:
+    import asyncio
+
     path = tmp_path / "world.db"
     runtime = AppRuntime(
         Settings(database_path=str(path), inference_mode="demo"), start_background_loop=False
     )
     sent: list[bool] = []
+
+    class Spectator:
+        async def accept(self): ...
+        async def send_text(self, text): ...
+        async def close(self, code=1000): ...
+
+    # Sin nadie mirando no se calcula ningún delta
+    await runtime.ws_manager.connect(Spectator())
+    await asyncio.sleep(0)
 
     async def capture(message):
         sent.append("world_map" in message.payload)
@@ -467,6 +478,7 @@ async def _broadcasts(tmp_path: Path) -> list[bool]:
     runtime.engine.state.world_map.zones.remove(zone)
     await runtime.broadcast_tick_update([])
     await runtime.broadcast_tick_update([])
+    await runtime.ws_manager.close_all()
     return sent
 
 
