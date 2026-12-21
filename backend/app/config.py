@@ -40,9 +40,13 @@ class Settings(BaseSettings):
 
     # Persistencia
     database_path: str = "data/world.db"
+    # Días de historia que se conservan; 0 lo guarda todo
+    history_days: int = 0
 
     # Inferencia local con Ollama
     ollama_base_url: str = "http://127.0.0.1:11434"
+    # Si se indica, se habla con Ollama por este socket Unix (el túnel del VPS)
+    ollama_socket: str | None = None
     ollama_model: str = "qwen3:4b-instruct"
     ollama_num_ctx: int = 4096
     ollama_num_predict: int = 192

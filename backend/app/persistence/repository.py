@@ -352,6 +352,17 @@ class WorldRepository:
                 ),
             )
 
+    def forget_before(self, day: int, keep_memories: list[str]) -> None:
+        """Borra sucesos, crónicas y recuerdos anteriores a un día, menos los indicados."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM world_events WHERE day < ?", (day,))
+            conn.execute("DELETE FROM daily_summaries WHERE day < ?", (day,))
+            conn.execute(
+                "DELETE FROM memories WHERE day < ? "
+                "AND id NOT IN (SELECT value FROM json_each(?))",
+                (day, json.dumps(keep_memories)),
+            )
+
     def load_events_for_day(self, day: int) -> list[WorldEvent]:
         """Recupera los eventos almacenados para un día específico."""
         with self._connect() as conn:

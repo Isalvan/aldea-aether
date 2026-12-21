@@ -1,0 +1,22 @@
+# Añadir al Caddyfile del VPS. Solo deja mirar: lo que no está en la lista responde 404.
+aldea.aetherhub.es {
+	root * /srv/sites/aldea
+
+	@mirar {
+		method GET HEAD
+		path /api/health /api/world /api/villagers/* /api/events /api/metrics /api/summaries /api/summaries/*
+	}
+	handle @mirar {
+		encode zstd gzip
+		reverse_proxy aldea:8000
+	}
+	handle /ws {
+		reverse_proxy aldea:8000
+	}
+	handle /api/* {
+		respond 404
+	}
+	handle {
+		import static_site
+	}
+}

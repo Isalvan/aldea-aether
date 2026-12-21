@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Cpu, Lock, LogOut, RotateCcw, Save, UsersRound, WandSparkles } from 'lucide-react';
 import { RESOURCE_LABELS, type ResourceType, type WorldState } from '../types/world';
 import { login, logout, useAdmin, type WSConnectionState } from '../api/client';
+import { SPECTATOR } from '../api/mode';
 import { ResourceIcon } from './ResourceIcon';
 
 interface TopBarProps {
@@ -120,11 +121,13 @@ export function TopBar({
           <RotateCcw size={17} />
         </button>
         </>}
-        <button type="button" onClick={() => admin ? logout() : dialog.current?.showModal()}
-          aria-label={admin ? 'Cerrar sesión' : 'Administrar aldea'}
-          title={admin ? 'Cerrar sesión' : 'Administrar aldea'}>
-          {admin ? <LogOut size={17} /> : <Lock size={17} />}
-        </button>
+        {!SPECTATOR && (
+          <button type="button" onClick={() => admin ? logout() : dialog.current?.showModal()}
+            aria-label={admin ? 'Cerrar sesión' : 'Administrar aldea'}
+            title={admin ? 'Cerrar sesión' : 'Administrar aldea'}>
+            {admin ? <LogOut size={17} /> : <Lock size={17} />}
+          </button>
+        )}
       </div>
       <dialog ref={dialog} className="access-dialog" aria-labelledby="access-title"
         onCancel={event => { if (pending) event.preventDefault(); }}

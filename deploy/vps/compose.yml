@@ -1,0 +1,38 @@
+# Aldea Aether en el VPS. Uso, desde esta carpeta: docker compose up -d --build
+name: aldea
+services:
+  aldea:
+    build: ../../backend
+    image: aldea-aether
+    restart: unless-stopped
+    stop_grace_period: 30s # guarda la partida al apagar
+    user: "${ALDEA_UID:?}:${ALDEA_GID:?}"
+    env_file: ${ALDEA_HOME:?}/aldea.env
+    environment:
+      DATABASE_PATH: /data/world.db
+      OLLAMA_SOCKET: /run/aldea/ollama.sock
+    volumes:
+      - ${ALDEA_HOME}/data:/data
+      - ${ALDEA_HOME}/run:/run/aldea:ro
+    ports:
+      - 127.0.0.1:8100:8000 # administrar por SSH, nunca abierto a internet
+    networks: [edge]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 1
+    logging:
+      driver: json-file
+      options: { max-size: 5m, max-file: "3" }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+networks:
+  edge:
+    external: true
+    name: ${ALDEA_NETWORK:-aether_edge}

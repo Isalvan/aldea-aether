@@ -117,6 +117,10 @@ Con las dependencias instaladas, ejecuta desde la raíz en Linux o WSL.
 
 La suite usa clientes en memoria y dobles de inferencia. Cubre sincronización de dos navegadores, permisos, pausa con decisiones pendientes, conservación de recursos, elecciones y recuperación desde SQLite. [GitHub Actions](.github/workflows/ci.yml) ejecuta las pruebas y compila TypeScript y Vite en cada push y pull request.
 
+## Ponerla en internet
+
+[deploy/vps](deploy/vps/README.md) deja el mundo en un servidor con Docker y Caddy, en modo de solo mirar, y usa la IA de tu PC por un túnel privado.
+
 ## Licencia
 
 [MIT](LICENSE) para el código del proyecto. Las dependencias, fuentes y modelos externos conservan sus propias licencias.

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { Lock, MessageCircleQuestion, RotateCcw, Send, X } from 'lucide-react';
 import { useAdmin } from '../api/client';
+import { SPECTATOR } from '../api/mode';
 import { askGuide, type GuideMention, type GuideResponse, type GuideTurn } from '../api/guide';
 import './GuidePanel.css';
 
@@ -31,7 +32,16 @@ function useNarrow(): boolean {
   );
 }
 
-export function GuidePanel({ onSelectVillager }: { onSelectVillager: (id: string) => void }) {
+interface GuidePanelProps {
+  onSelectVillager: (id: string) => void;
+}
+
+// Preguntar exige administrador: en la web pública no se ofrece
+export function GuidePanel(props: GuidePanelProps) {
+  return SPECTATOR ? null : <GuideChat {...props} />;
+}
+
+function GuideChat({ onSelectVillager }: GuidePanelProps) {
   const admin = useAdmin();
   const fullScreen = useNarrow();
   const [open, setOpen] = useState(false);

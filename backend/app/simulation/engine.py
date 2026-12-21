@@ -1462,6 +1462,7 @@ class SimulationEngine:
             politics.advance_politics_for_new_day(self)
             society.advance_society_for_new_day(self)
             self.save()
+            self._forget_old_history()
         else:
             # Limpiar banner temporal vencido y actualizar temperatura por fase del día
             if (
@@ -2368,10 +2369,27 @@ class SimulationEngine:
             source="rules_demo",
         )
 
+    def _oldest_kept_day(self) -> int:
+        days = self.settings.history_days
+        return max(1, self.state.clock.day - days) if days > 0 else 1
+
+    def _forget_old_history(self) -> None:
+        """Con límite de historia, borra lo antiguo salvo los recuerdos que aún se usan."""
+        oldest = self._oldest_kept_day()
+        if oldest <= 1:
+            return
+        self.daily_summaries = {
+            day: ds for day, ds in self.daily_summaries.items() if day >= oldest
+        }
+        self.state.daily_summaries = self.get_daily_summaries()
+        if self.repository is not None:
+            in_use = [m.id for owned in self.memories.values() for m in owned]
+            self.repository.forget_before(oldest, in_use)
+
     def _backfill_missing_daily_summaries(self) -> None:
         """Genera resúmenes base retroactivos para días anteriores sin crónica guardada."""
         created_any = False
-        for past_day in range(1, self.state.clock.day):
+        for past_day in range(self._oldest_kept_day(), self.state.clock.day):
             if past_day in self.daily_summaries:
                 continue
             day_events = self._collect_events_for_day(past_day)
