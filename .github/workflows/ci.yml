@@ -37,3 +37,38 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+
+  desplegar:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: desplegar
+    environment:
+      name: production
+      url: https://aldea.aetherhub.es
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: deploy/vps/empaquetar.sh > "$RUNNER_TEMP/paquete.tgz"
+      - name: Publicar en el VPS
+        env:
+          CLAVE: ${{ secrets.ALDEA_SSH_KEY }}
+          SERVIDOR: ${{ secrets.VPS_KNOWN_HOSTS }}
+          DESTINO: ${{ secrets.VPS_DESTINO }}
+        run: |
+          install -m 700 -d ~/.ssh
+          (umask 077; printf '%s\n' "$CLAVE" > ~/.ssh/aldea)
+          printf '%s\n' "$SERVIDOR" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/aldea -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ServerAliveInterval=30 "$DESTINO" < "$RUNNER_TEMP/paquete.tgz"
+      - name: Comprobar la web
+        run: |
+          test "$(curl -fsS --retry 5 --retry-all-errors https://aldea.aetherhub.es/version.txt)" = "$GITHUB_SHA"
+          curl -fsS --retry 5 --retry-all-errors https://aldea.aetherhub.es/api/health

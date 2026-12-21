@@ -24,6 +24,22 @@ El mundo vive en el VPS y no se apaga. Tu PC solo presta la IA: abre él la cone
 3. Desde el repositorio, publica con `deploy/vps/publicar.sh usuario@servidor` (en WSL, `SSH=ssh.exe` delante usa las claves de Windows).
 4. Añade [aldea.caddy](aldea.caddy) al Caddyfile, valídalo con `caddy validate` y recarga Caddy. Si tiene `admin off`, no admite recargas: reinicia el contenedor.
 
+## Publicar sola
+
+Al juntar en `main`, si las pruebas pasan, GitHub Actions empaqueta y publica. Si el servidor nuevo no arranca, vuelve el anterior. Necesita el entorno `production`, limitado a `main`, con tres secretos:
+
+- `ALDEA_SSH_KEY`: una clave solo para esto.
+- `VPS_DESTINO`: `usuario@servidor`.
+- `VPS_KNOWN_HOSTS`: la línea del servidor en `known_hosts`.
+
+En el VPS, la clave pública va en `~/.ssh/authorized_keys` atada a un único comando:
+
+```text
+restrict,command="/home/USUARIO/aldea/vps/recibir.sh" ssh-ed25519 AAAA… aldea-github
+```
+
+`compose.yml` y `recibir.sh` no viajan en el paquete: quien los cambia controla Docker, y con él el VPS. Si los tocas, publica una vez a mano. Lo mismo con Caddy y el túnel.
+
 ## Prestar la IA
 
 En Windows, con Ollama abierto:
