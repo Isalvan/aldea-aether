@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -788,6 +788,27 @@ class SaveSlot(BaseModel):
 
 class CreateSaveRequest(BaseModel):
     name: str = Field(min_length=1, max_length=60)
+
+
+class TickUpdatePayload(TypedDict):
+    """Delta de `tick_update`: solo `clock` y `new_events` van siempre.
+
+    `villagers` son parciales `{id, ...campos cambiados}`, salvo con `villagers_full`.
+    """
+
+    clock: dict[str, Any]
+    new_events: list[dict[str, Any]]
+    villagers: NotRequired[list[dict[str, Any]]]
+    villagers_full: NotRequired[bool]
+    environment: NotRequired[dict[str, Any]]
+    politics: NotRequired[dict[str, Any]]
+    society: NotRequired[dict[str, Any]]
+    market_prices: NotRequired[dict[str, int]]
+    global_resources: NotRequired[dict[str, int]]
+    animals: NotRequired[list[dict[str, Any]]]
+    resource_nodes: NotRequired[list[dict[str, Any]]]
+    inference_metrics: NotRequired[dict[str, Any]]
+    world_map: NotRequired[dict[str, Any]]
 
 
 class WSMessage(BaseModel):

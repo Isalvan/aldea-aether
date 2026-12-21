@@ -122,6 +122,11 @@ class OllamaInferenceProvider:
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
             base_url=self.base_url,
+            transport=(
+                httpx.AsyncHTTPTransport(uds=settings.ollama_socket)
+                if settings.ollama_socket
+                else None
+            ),
             timeout=httpx.Timeout(self.timeout_seconds, connect=3.0),
         )
 

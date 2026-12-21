@@ -18,6 +18,7 @@ from app.schemas import (
     DailySummary,
     InferenceMode,
     SaveSlot,
+    TickUpdatePayload,
     Villager,
     WSMessage,
     WorldEvent,
@@ -27,6 +28,30 @@ from app.simulation import civic, planning
 from app.simulation.engine import SimulationEngine
 
 logger = logging.getLogger(__name__)
+
+# Claves de WorldState que viajan en tick_update cuando cambian (aparte, mapa y nodos)
+_DELTA_FIELDS = {
+    "clock",
+    "environment",
+    "politics",
+    "society",
+    "market_prices",
+    "villagers",
+    "global_resources",
+    "animals",
+    "inference_metrics",
+}
+
+
+def _villager_patches(
+    before: list[dict[str, Any]], after: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    patches = []
+    for old, new in zip(before, after):
+        changed = {key: value for key, value in new.items() if old[key] != value}
+        if changed:
+            patches.append({"id": new["id"], **changed})
+    return patches
 
 
 class AppRuntime:
@@ -45,7 +70,13 @@ class AppRuntime:
         self.save_manager = SaveManager(db_path=db_path)
         self.engine = SimulationEngine(settings=settings, repository=self.repository)
         self.inference = InferenceService(settings=settings, provider=provider)
-        self.ws_manager = ConnectionManager()
+        self.ws_manager = ConnectionManager(
+            snapshot=self._snapshot_message, max_clients=settings.max_spectators
+        )
+        # Lo último difundido: los deltas se calculan contra esto
+        self._base: dict[str, Any] | None = None
+        # Claves que los clientes han podido recibir por otra vía y hay que repetir
+        self._stale: set[str] = set()
         self.civic_desk = civic.CivicDesk()
         # Con el modelo al mando, las reglas dejan lo serio en sus manos
         self.engine.llm_active = lambda: self.inference.active_mode == "ollama"
@@ -57,8 +88,6 @@ class AppRuntime:
 
         self._loop_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
-        self._broadcast_tasks: set[asyncio.Task[None]] = set()
-        self._last_map_revision: int = self.engine.state.world_map.revision
 
     async def startup(self) -> None:
         """Comprueba Ollama, sincroniza métricas y arranca el bucle de simulación."""
@@ -90,12 +119,6 @@ class AppRuntime:
             villager.pending_decision = False
         self.engine.update_inference_metrics(self.inference.get_metrics())
         self.engine.save()
-
-        if self._broadcast_tasks:
-            for task in list(self._broadcast_tasks):
-                task.cancel()
-            await asyncio.gather(*self._broadcast_tasks, return_exceptions=True)
-            self._broadcast_tasks.clear()
 
         await self.ws_manager.close_all()
 
@@ -235,13 +258,14 @@ class AppRuntime:
 
     def _on_async_decision_applied(self, event: WorldEvent) -> None:
         self.engine.update_inference_metrics(self.inference.get_metrics())
-        self._schedule_broadcast(
+        self.ws_manager.publish(
             WSMessage(
                 type="event",
                 payload={"event": event.model_dump()},
             )
         )
-        self._schedule_broadcast(
+        self.mark_stale("inference_metrics")
+        self.ws_manager.publish(
             WSMessage(
                 type="metrics",
                 payload=self.inference.get_detailed_metrics(),
@@ -249,54 +273,77 @@ class AppRuntime:
         )
 
     def _on_daily_summary_applied(self, summary: DailySummary) -> None:
-        self._schedule_broadcast(
+        self.ws_manager.publish(
             WSMessage(
                 type="daily_summary",
                 payload={"summary": summary.model_dump()},
             )
         )
 
-    def _schedule_broadcast(self, message: WSMessage) -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        task = loop.create_task(self.ws_manager.broadcast(message))
-        self._broadcast_tasks.add(task)
-        task.add_done_callback(self._broadcast_tasks.discard)
-
     def build_world_snapshot(self) -> WorldState:
         self.engine.update_inference_metrics(self.inference.get_metrics())
         return self.engine.get_world_state()
 
+    def mark_stale(self, key: str) -> None:
+        """Alguien ha visto un valor fuera de los deltas: reenviarlo aunque vuelva al de la base."""
+        self._stale.add(key)
+
+    def _delta(
+        self, state: WorldState, new_events: list[WorldEvent]
+    ) -> tuple[TickUpdatePayload, bool]:
+        """Cambios desde la última difusión (y si hay alguno); deja el estado como nueva base."""
+        current = state.model_dump(include=_DELTA_FIELDS)
+        current["resource_nodes"] = [n.model_dump() for n in state.world_map.resource_nodes]
+        current["map_revision"] = state.world_map.revision
+        base, self._base = self._base or {}, current
+        stale, self._stale = self._stale, set()
+
+        payload: dict[str, Any] = {
+            "clock": current["clock"],
+            "new_events": [e.model_dump() for e in new_events],
+        }
+        for key, value in current.items():
+            if key in ("clock", "villagers", "map_revision"):
+                continue
+            if key in stale or key not in base or base[key] != value:
+                payload[key] = value
+
+        before, after = base.get("villagers"), current["villagers"]
+        if before is None or [v["id"] for v in before] != [v["id"] for v in after]:
+            payload["villagers"] = after
+            payload["villagers_full"] = True
+        elif patches := _villager_patches(before, after):
+            payload["villagers"] = patches
+
+        if base and base["map_revision"] != current["map_revision"]:
+            payload["world_map"] = state.world_map.model_dump()
+
+        changed = bool(new_events) or len(payload) > 2 or base.get("clock") != current["clock"]
+        return payload, changed  # type: ignore[return-value]
+
+    def _snapshot_message(self) -> str:
+        """Snapshot para un cliente, igualando antes la base para el resto.
+
+        No hay ningún await: ningún delta puede colarse entre la base y el snapshot, y
+        un valor que vuelva atrás (A→B→A) se detecta porque la base ya es B.
+        """
+        state = self.build_world_snapshot()
+        payload, changed = self._delta(state, [])
+        if changed:
+            self.ws_manager.publish(WSMessage(type="tick_update", payload=payload))
+        return WSMessage(type="world_snapshot", payload=state.model_dump()).model_dump_json()
+
     async def broadcast_tick_update(self, new_events: list[WorldEvent]) -> None:
         state = self.build_world_snapshot()
-        payload: dict[str, Any] = {
-            "clock": state.clock.model_dump(),
-            "environment": state.environment.model_dump(),
-            "politics": state.politics.model_dump(),
-            "society": state.society.model_dump(),
-            "market_prices": state.market_prices,
-            "villagers": [v.model_dump() for v in state.villagers],
-            "global_resources": state.global_resources,
-            "animals": [a.model_dump() for a in state.animals],
-            "resource_nodes": [n.model_dump() for n in state.world_map.resource_nodes],
-            "new_events": [e.model_dump() for e in new_events],
-            "inference_metrics": state.inference_metrics.model_dump(),
-        }
-        if state.world_map.revision != self._last_map_revision:
-            self._last_map_revision = state.world_map.revision
-            map_dump = state.world_map.model_dump()
-            payload["world_map"] = map_dump
-            payload["map"] = map_dump
-        message = WSMessage(type="tick_update", payload=payload)
-        await self.ws_manager.broadcast(message)
+        if not self.ws_manager.connection_count:
+            self._base = None  # Quien entre recibirá un snapshot, que fija otra base
+            return
+        payload, _ = self._delta(state, new_events)
+        await self.ws_manager.broadcast(WSMessage(type="tick_update", payload=payload))
 
     async def broadcast_world_snapshot(self) -> None:
-        state = self.build_world_snapshot()
-        await self.ws_manager.broadcast(
-            WSMessage(type="world_snapshot", payload=state.model_dump())
-        )
+        self._base = None
+        self.ws_manager.resync_all()
 
     # ------------------------------------------------------------------
     # Comandos de control del administrador
@@ -358,7 +405,6 @@ class AppRuntime:
             self.inference.notify_world_reset()
             self.civic_desk = civic.CivicDesk()
             state = self.engine.reset_world(seed=seed)
-            self._last_map_revision = state.world_map.revision
             self.engine.update_inference_metrics(self.inference.get_metrics())
             result = {
                 "action": "reset_world",
@@ -370,6 +416,7 @@ class AppRuntime:
             raise ValueError(f"Acción de control no soportada: {action}")
 
         self.engine.update_inference_metrics(self.inference.get_metrics())
+        self.mark_stale("inference_metrics")
         await self.ws_manager.broadcast(
             WSMessage(type="control_ack", payload=result)
         )
@@ -395,7 +442,6 @@ class AppRuntime:
             return None
 
         state = self.engine.reload_from_repository()
-        self._last_map_revision = state.world_map.revision
         loaded_mode = state.inference_metrics.mode
         if loaded_mode in ("ollama", "demo"):
             self.inference.set_mode(loaded_mode)

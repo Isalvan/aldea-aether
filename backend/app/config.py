@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     admin_token: SecretStr | None = None
     host: str = "127.0.0.1"
     port: int = 8000
+    # Navegadores mirando a la vez; 0 = sin límite
+    max_spectators: int = Field(default=0, ge=0)
     cors_origins: list[str] = Field(
         default_factory=lambda: [
             "http://localhost:5173",
@@ -40,9 +42,13 @@ class Settings(BaseSettings):
 
     # Persistencia
     database_path: str = "data/world.db"
+    # Días de historia que se conservan; 0 lo guarda todo
+    history_days: int = 0
 
     # Inferencia local con Ollama
     ollama_base_url: str = "http://127.0.0.1:11434"
+    # Si se indica, se habla con Ollama por este socket Unix (el túnel del VPS)
+    ollama_socket: str | None = None
     ollama_model: str = "qwen3:4b-instruct"
     ollama_num_ctx: int = 4096
     ollama_num_predict: int = 192

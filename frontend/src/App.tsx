@@ -15,6 +15,7 @@ import {
   WorldSocketClient,
   type WSConnectionState,
 } from './api/client';
+import { applyTickUpdate, mergeEvents } from './api/tick';
 import { AdminModal } from './components/AdminModal';
 import { DailySummariesPanel } from './components/DailySummariesPanel';
 import { GuidePanel } from './components/GuidePanel';
@@ -25,21 +26,15 @@ import { TimelinePanel } from './components/TimelinePanel';
 import { TopBar } from './components/TopBar';
 import { VillagerPanel } from './components/VillagerPanel';
 import type {
-  Animal,
   DailySummary,
-  EnvironmentState,
   InferenceMetrics,
   InferenceMode,
-  PoliticsState,
   Relationship,
-  ResourceNode,
-  ResourceType,
-  SocietyState,
+  TickUpdatePayload,
   Villager,
   VillagerDetail,
   WorldClock,
   WorldEvent,
-  WorldMap,
   WorldState,
   WSMessage,
 } from './types/world';
@@ -54,16 +49,6 @@ function mergeSummaries(existing: DailySummary[], incoming: DailySummary[]): Dai
   for (const s of existing) map.set(s.day, s);
   for (const s of incoming) map.set(s.day, s);
   return Array.from(map.values()).sort((a, b) => b.day - a.day);
-}
-
-function mergeEvents(existing: WorldEvent[], incoming: WorldEvent[]): WorldEvent[] {
-  if (incoming.length === 0) return existing;
-  const map = new Map<string, WorldEvent>();
-  for (const ev of existing) map.set(ev.id, ev);
-  for (const ev of incoming) map.set(ev.id, ev);
-  return Array.from(map.values())
-    .sort((a, b) => b.tick - a.tick)
-    .slice(0, 120);
 }
 
 export function App() {
@@ -93,13 +78,17 @@ export function App() {
     panelBodyRef.current?.scrollTo(0, 0);
   }, [activeTab, selectedVillagerId]);
 
+  const [villageFull, setVillageFull] = useState(false);
+  // Con el WebSocket al día, REST no pisa el mundo: los deltas dejarían de encajar
+  const liveRef = useRef(false);
+
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedVillagerId;
 
   const hydrateWorld = useCallback(async () => {
     try {
       const state = await worldApi.getWorld();
-      setWorld(state);
+      if (!liveRef.current) setWorld(state);
       setLoadError(null);
     } catch (err) {
       setLoadError(
@@ -131,6 +120,7 @@ export function App() {
     if (msg.type === 'world_snapshot') {
       const snapshot = (payload.world ?? payload) as unknown as WorldState;
       if (snapshot && snapshot.world_map && snapshot.clock) {
+        liveRef.current = true;
         setWorld(snapshot);
         setLoadError(null);
       }
@@ -139,80 +129,8 @@ export function App() {
 
     if (msg.type === 'tick_update') {
       setLoadError(null);
-      setWorld((prev) => {
-        // Si el backend envía el WorldState completo (no un tick_update parcial con world_map)
-        if (
-          payload.world_map &&
-          payload.clock &&
-          typeof payload.world_id === 'string' &&
-          Array.isArray(payload.recent_events)
-        ) {
-          return payload as unknown as WorldState;
-        }
-        if (payload.world && typeof payload.world === 'object') {
-          const w = payload.world as unknown as WorldState;
-          if (w.world_map && w.clock) return w;
-        }
-        if (!prev) return prev;
-
-        const nextClock = (payload.clock as WorldClock | undefined) ?? prev.clock;
-        const nextVillagers =
-          (payload.villagers as Villager[] | undefined) ?? prev.villagers;
-        const nextResources =
-          (payload.global_resources as Partial<Record<ResourceType, number>> | undefined) ??
-          prev.global_resources;
-        const nextMetrics =
-          (payload.inference_metrics as InferenceMetrics | undefined) ??
-          prev.inference_metrics;
-        const nextNodes = payload.resource_nodes as ResourceNode[] | undefined;
-        const incomingEvents =
-          (payload.new_events as WorldEvent[] | undefined) ??
-          (payload.events as WorldEvent[] | undefined) ??
-          (payload.recent_events as WorldEvent[] | undefined) ??
-          [];
-
-        const incomingSummaries =
-          (payload.daily_summaries as DailySummary[] | undefined) ?? [];
-        const nextEnvironment =
-          (payload.environment as EnvironmentState | undefined) ?? prev.environment;
-        const nextPolitics =
-          (payload.politics as PoliticsState | undefined) ?? prev.politics;
-        const nextSociety =
-          (payload.society as SocietyState | undefined) ?? prev.society;
-        const nextAnimals = (payload.animals as Animal[] | undefined) ?? prev.animals;
-        const nextMarketPrices =
-          (payload.market_prices as Record<string, number> | undefined) ?? prev.market_prices;
-        const nextFullMap =
-          (payload.map as WorldMap | undefined) ??
-          (payload.world_map as WorldMap | undefined);
-
-        const resolvedMap = nextFullMap
-          ? nextNodes
-            ? { ...nextFullMap, resource_nodes: nextNodes }
-            : nextFullMap
-          : nextNodes
-          ? { ...prev.world_map, resource_nodes: nextNodes }
-          : prev.world_map;
-
-        return {
-          ...prev,
-          clock: nextClock,
-          villagers: nextVillagers,
-          global_resources: nextResources,
-          environment: nextEnvironment,
-          politics: nextPolitics,
-          society: nextSociety,
-          animals: nextAnimals,
-          market_prices: nextMarketPrices,
-          inference_metrics: nextMetrics,
-          world_map: resolvedMap,
-          recent_events: mergeEvents(prev.recent_events, incomingEvents),
-          daily_summaries:
-            incomingSummaries.length > 0
-              ? mergeSummaries(prev.daily_summaries ?? [], incomingSummaries)
-              : prev.daily_summaries,
-        };
-      });
+      const update = payload as unknown as TickUpdatePayload;
+      setWorld((prev) => (prev ? applyTickUpdate(prev, update) : prev));
       return;
     }
 
@@ -273,10 +191,9 @@ export function App() {
       onMessage: handleWSMessage,
       onStatusChange: (status) => {
         setWsStatus(status);
-        if (status === 'connected') {
-          void hydrateWorld();
-        }
+        if (status !== 'connected') liveRef.current = false;
       },
+      onFull: setVillageFull,
     });
     // Skip the discarded development mount before opening a real WebSocket.
     const start = window.setTimeout(() => {
@@ -452,7 +369,8 @@ export function App() {
     }
   };
 
-  const bannerError = controlError ?? loadError;
+  const bannerError =
+    controlError ?? (villageFull ? 'La aldea está llena, vuelve en un rato' : loadError);
 
   return (
     <div className="app-shell">
