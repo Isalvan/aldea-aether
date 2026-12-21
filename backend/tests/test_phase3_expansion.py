@@ -35,12 +35,12 @@ def _make_engine(tmp_path: Path, seed: int = 42) -> SimulationEngine:
     return SimulationEngine(settings=settings, repository=WorldRepository(db_path), seed=seed)
 
 
-def test_aldea_aether_map_48x36_and_building_materialization(tmp_path: Path) -> None:
+def test_aldea_aether_map_72x54_and_building_materialization(tmp_path: Path) -> None:
     engine = _make_engine(tmp_path)
     assert engine.state.world_id == "aldea-aether"
     assert engine.state.name == "Aldea Aether"
-    assert engine.state.world_map.width == 48
-    assert engine.state.world_map.height == 36
+    assert engine.state.world_map.width == 72
+    assert engine.state.world_map.height == 54
 
     zones_before = len(engine.state.world_map.zones)
     builder = engine.state.villagers[0]

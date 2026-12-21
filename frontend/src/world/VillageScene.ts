@@ -1,13 +1,18 @@
 import Phaser from 'phaser';
-import { FOREST_MARGIN, paintLandscape } from './landscape';
+import {
+  FOREST_MARGIN, paintLandscape, paintStump, paintTree, STUMP_SIZE, TREE_FOOT, TREE_SIZE, type TreePlacement,
+} from './landscape';
 import {
   ACTION_LABELS,
+  SPECIES_LABELS,
+  type Animal,
+  type AnimalSpecies,
   type ConstructionProject,
-  type DayPhase,
   type Relationship,
   type SeasonType,
   type Villager,
   type WeatherType,
+  type WorldClock,
   type WorldMap,
   type WorldState,
 } from '../types/world';
@@ -18,19 +23,53 @@ import {
   generateWorldTextures,
   TILE_SIZE,
 } from './pixelArt';
+import { animalSize, ensureAnimalTextures, ensureCombatTextures } from './animals';
+import { DAY_MINUTES, lightAt } from './daylight';
 
-interface VillagerVisual {
+/** Lo que comparten vecinos y animales: caminar, recibir golpes y mostrar la vida. */
+interface Mover {
   container: Phaser.GameObjects.Container;
+  /** Name, activity and speech: drawn above buildings and night lighting. */
+  overlay: Phaser.GameObjects.Container;
   sprite: Phaser.GameObjects.Image;
+  frameKeys: string[];
+  targetX: number;
+  targetY: number;
+  /** Pixels per millisecond. */
+  walkSpeed: number;
+  health: number;
+  healthRatio: number;
+  healthBar: Phaser.GameObjects.Graphics;
+  /** Milisegundos que quedan de destello y sacudida tras un golpe. */
+  hurtMs: number;
+}
+
+interface AnimalVisual extends Mover {
+  species: AnimalSpecies;
+  nameText: Phaser.GameObjects.Text;
+  danger: Phaser.GameObjects.Image;
+  leaving: boolean;
+}
+
+interface DamageNumber {
+  text: Phaser.GameObjects.Text;
+  tick: number;
+  total: number;
+  age: number;
+  y: number;
+}
+
+interface VillagerVisual extends Mover {
+  weapon: Phaser.GameObjects.Image;
+  armed: boolean;
+  recovering: boolean;
   selectRing: Phaser.GameObjects.Image;
   nameText: Phaser.GameObjects.Text;
   activityText: Phaser.GameObjects.Text;
   speechContainer: Phaser.GameObjects.Container;
   speechBg: Phaser.GameObjects.Graphics;
   speechText: Phaser.GameObjects.Text;
-  frameKeys: string[];
-  targetX: number;
-  targetY: number;
+  indoors: boolean;
   lastSpeechShown: string;
   speechStartedAt: number;
   speechExpiresAt: number;
@@ -38,21 +77,32 @@ interface VillagerVisual {
   bubbleHeight: number;
 }
 
-interface DayNightStyle {
-  color: number;
-  alpha: number;
-  glowAlpha: number;
-}
-
-const DAY_NIGHT_STYLES: Record<DayPhase, DayNightStyle> = {
-  dawn: { color: 0xf4a261, alpha: 0.14, glowAlpha: 0.32 },
-  morning: { color: 0xffffff, alpha: 0.0, glowAlpha: 0.0 },
-  afternoon: { color: 0xffe8b6, alpha: 0.04, glowAlpha: 0.0 },
-  evening: { color: 0xd96b27, alpha: 0.22, glowAlpha: 0.65 },
-  night: { color: 0x101c3a, alpha: 0.44, glowAlpha: 0.92 },
-};
+/** Cuánto tarda en notarse un cambio de tiempo o de estación. */
+const WEATHER_FADE_MS = 1400;
 
 const MAX_VISIBLE_SPEECH_BUBBLES = 2;
+const HURT_MS = 320;
+const DAMAGE_MS = 1100;
+/** Zoom a partir del cual los animales llevan nombre sin pasar el ratón. */
+const ANIMAL_NAME_ZOOM = 2.2;
+/** Los pies de una figura quedan estos píxeles por debajo de su posición. */
+const FEET_Y = 10;
+/** Golpes para derribar un edificio (DEMOLISH_WORK en el motor). */
+const DEMOLISH_WORK = 12;
+/** Lado del pueblo original: el encuadre inicial no se aleja para enseñar todo el bosque. */
+const TOWN_WIDTH = 48;
+const TOWN_HEIGHT = 36;
+const SPRITE_SCALE = 1.45;
+
+const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+
+// Farther than this is a loaded save or a tab waking up, not a walk.
+const TELEPORT_DISTANCE = 4 * TILE_SIZE;
+
+/** Buildings and villagers share one order by the ground they stand on, below the lighting (90). */
+function groundDepth(y: number): number {
+  return Phaser.Math.Clamp(41 + y * .035, 41, 87);
+}
 
 export interface VillageSceneCallbacks {
   onSelectVillager: (villagerId: string | null) => void;
@@ -77,8 +127,23 @@ export class VillageScene extends Phaser.Scene {
   private glowSprites: Phaser.GameObjects.Image[] = [];
   private showLabels = false;
   private zoneLabels: Phaser.GameObjects.Text[] = [];
+  private standingProps: Phaser.GameObjects.Image[] = [];
+  private trees: Phaser.GameObjects.Image[] = [];
+  private treeByTile = new Map<string, Phaser.GameObjects.Image>();
+  private stumps = new Map<string, Phaser.GameObjects.Image>();
+  private demolitionLayer: Phaser.GameObjects.Container | null = null;
+  private demolitionSig = '';
+  private lastTick = -1;
+  private lastTickAt = 0;
+  private tickMs = 500;
   private resourceBadges = new Map<string, Phaser.GameObjects.Text>();
   private villagerVisuals = new Map<string, VillagerVisual>();
+  private animalVisuals = new Map<string, AnimalVisual>();
+  private damageNumbers = new Map<string, DamageNumber>();
+  private hoveredAnimalId: string | null = null;
+  /** Tick del estado anterior; -1 mientras no haya con qué comparar. */
+  private seenTick = -1;
+  private showDamage = false;
 
   private lightingOverlay: Phaser.GameObjects.Rectangle | null = null;
   private weatherGfx: Phaser.GameObjects.Graphics | null = null;
@@ -86,11 +151,14 @@ export class VillageScene extends Phaser.Scene {
   private currentSeason: SeasonType = 'spring';
   private rainDrops: { x: number; y: number; speed: number; len: number }[] = [];
   private lightningAlpha = 0;
-  private currentTintColor = 0xffffff;
-  private currentTintAlpha = 0;
-  private targetTintColor = 0xffffff;
-  private targetTintAlpha = 0;
-  private targetGlowAlpha = 0;
+  /** Hora que se está dibujando, en minutos; alcanza a la del servidor poco a poco. */
+  private lightMinutes = 0;
+  private clockMinutes = 0;
+  /** Minutos simulados por milisegundo real. */
+  private lightSpeed = 0;
+  private lightReady = false;
+  /** Tinte de clima o estación, mezclado con la luz de la hora. */
+  private weatherTint = { r: 255, g: 255, b: 255, floor: 0, weight: 0, glow: 0 };
 
   private waterTimer = 0;
   private waterFrame = 0;
@@ -106,6 +174,8 @@ export class VillageScene extends Phaser.Scene {
   private camStartY = 0;
   private pinchStartDist = 0;
   private pinchStartZoom = 1;
+  private pinchMidX = 0;
+  private pinchMidY = 0;
   private hoveredVillagerId: string | null = null;
 
   constructor(callbacks: VillageSceneCallbacks) {
@@ -115,12 +185,14 @@ export class VillageScene extends Phaser.Scene {
 
   create(): void {
     generateWorldTextures(this);
+    ensureCombatTextures(this);
     this.cameras.main.setBackgroundColor('#162620');
     this.cameras.main.setRoundPixels(false);
 
     this.mapLayer = this.add.container(0, 0).setDepth(0);
-    this.buildingLayer = this.add.container(0, 0).setDepth(40);
+    this.buildingLayer = this.add.container(0, 0).setDepth(88);
     this.constructionContainer = this.add.container(0, 0).setDepth(45);
+    this.demolitionLayer = this.add.container(0, 0).setDepth(89);
     this.relationshipGfx = this.add.graphics().setDepth(95);
 
     // Full-screen lighting overlay fixed to camera
@@ -211,13 +283,21 @@ export class VillageScene extends Phaser.Scene {
       cam.height / ((map.height + margin) * TILE_SIZE));
   }
 
-  private zoomTo(value: number): void {
+  /** Keeps the world point under `anchor` (screen pixels) still while zooming. */
+  private zoomTo(value: number, anchor?: { x: number; y: number }): void {
+    const cam = this.cameras.main;
     const min = this.minZoom();
-    this.cameras.main.setZoom(Phaser.Math.Clamp(value, min, Math.max(min, 3.2)));
+    const before = cam.zoom;
+    cam.setZoom(Phaser.Math.Clamp(value, min, Math.max(min, 3.2)));
+    // While following, the villager stays the centre of the view.
+    if (!anchor || this.followSelected) return;
+    const shift = 1 / before - 1 / cam.zoom;
+    cam.scrollX += (anchor.x - cam.width / 2) * shift;
+    cam.scrollY += (anchor.y - cam.height / 2) * shift;
   }
 
-  public adjustZoom(delta: number): void {
-    if (this.cameras?.main) this.zoomTo(this.cameras.main.zoom + delta);
+  public adjustZoom(delta: number, anchor?: { x: number; y: number }): void {
+    if (this.cameras?.main) this.zoomTo(this.cameras.main.zoom + delta, anchor);
   }
 
   public recenterMap(): void {
@@ -230,7 +310,8 @@ export class VillageScene extends Phaser.Scene {
     const worldW = map.width * TILE_SIZE;
     const worldH = map.height * TILE_SIZE;
     const cam = this.cameras.main;
-    const fit = Math.min(cam.width / worldW, cam.height / worldH);
+    const fit = Math.min(cam.width / (Math.min(map.width, TOWN_WIDTH) * TILE_SIZE),
+      cam.height / (Math.min(map.height, TOWN_HEIGHT) * TILE_SIZE));
     // Newer maps have a wider meadow around the inhabited area.
     this.zoomTo(Math.max(.88, fit * (map.width >= 44 ? 1.18 : .98)));
     cam.centerOn(worldW / 2, worldH / 2);
@@ -263,7 +344,7 @@ export class VillageScene extends Phaser.Scene {
   private setupCameraControls(): void {
     this.input.addPointer(1);
 
-    this.input.on('gameout', () => { this.hoveredVillagerId = null; });
+    this.input.on('gameout', () => { this.hoveredVillagerId = null; this.hoveredAnimalId = null; });
     this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
       const p1 = this.input.pointer1;
       const p2 = this.input.pointer2;
@@ -271,6 +352,8 @@ export class VillageScene extends Phaser.Scene {
         this.isDragging = false;
         this.pinchStartDist = Phaser.Math.Distance.Between(p1.x, p1.y, p2.x, p2.y);
         this.pinchStartZoom = this.cameras.main.zoom;
+        this.pinchMidX = (p1.x + p2.x) / 2;
+        this.pinchMidY = (p1.y + p2.y) / 2;
         return;
       }
 
@@ -288,13 +371,23 @@ export class VillageScene extends Phaser.Scene {
       if (p1.isDown && p2.isDown && this.pinchStartDist > 0) {
         const dist = Phaser.Math.Distance.Between(p1.x, p1.y, p2.x, p2.y);
         const ratio = dist / this.pinchStartDist;
-        this.zoomTo(this.pinchStartZoom * ratio);
+        const mid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+        if (!this.followSelected) {
+          const cam = this.cameras.main;
+          cam.scrollX -= (mid.x - this.pinchMidX) / cam.zoom;
+          cam.scrollY -= (mid.y - this.pinchMidY) / cam.zoom;
+        }
+        this.pinchMidX = mid.x;
+        this.pinchMidY = mid.y;
+        this.zoomTo(this.pinchStartZoom * ratio, mid);
         return;
       }
 
       if (!pointer.isDown && !pointer.wasTouch) {
         this.hoveredVillagerId = this.nearestVillager(pointer.worldX, pointer.worldY, 18);
-        this.input.setDefaultCursor(this.hoveredVillagerId ? 'pointer' : 'grab');
+        this.hoveredAnimalId = this.hoveredVillagerId
+          ? null : this.nearestAnimal(pointer.worldX, pointer.worldY);
+        this.input.setDefaultCursor(this.hoveredVillagerId || this.hoveredAnimalId ? 'pointer' : 'grab');
       }
       if (!this.isDragging || !pointer.isDown) return;
       const dx = pointer.x - this.dragStartX;
@@ -326,13 +419,13 @@ export class VillageScene extends Phaser.Scene {
     this.input.on(
       'wheel',
       (
-        _pointer: Phaser.Input.Pointer,
+        pointer: Phaser.Input.Pointer,
         _gameObjects: Phaser.GameObjects.GameObject[],
         _deltaX: number,
         deltaY: number
       ) => {
         const zoomStep = deltaY > 0 ? -0.14 : 0.14;
-        this.adjustZoom(zoomStep);
+        this.adjustZoom(zoomStep, pointer);
       }
     );
   }
@@ -352,8 +445,28 @@ export class VillageScene extends Phaser.Scene {
     return closestId;
   }
 
+  private nearestAnimal(worldX: number, worldY: number): string | null {
+    let closestId: string | null = null;
+    let closest = 1;
+    this.animalVisuals.forEach((vis, id) => {
+      if (vis.leaving) return;
+      const { w, h } = animalSize(vis.species);
+      const radius = Math.max(16, w * SPRITE_SCALE / 2);
+      const d = Phaser.Math.Distance.Between(worldX, worldY,
+        vis.container.x, vis.container.y + FEET_Y - h * SPRITE_SCALE / 2) / radius;
+      if (d < closest) {
+        closest = d;
+        closestId = id;
+      }
+    });
+    return closestId;
+  }
+
   private handleWorldClick(worldX: number, worldY: number): void {
     const closestId = this.nearestVillager(worldX, worldY, 24);
+    // Tocar un animal enseña su nombre sin soltar a quien esté seleccionado.
+    this.hoveredAnimalId = closestId ? null : this.nearestAnimal(worldX, worldY);
+    if (this.hoveredAnimalId) return;
     this.setSelectedVillager(closestId);
     this.callbacks.onSelectVillager(closestId);
   }
@@ -362,12 +475,23 @@ export class VillageScene extends Phaser.Scene {
     const map = state.world_map;
     const base = `${map.seed}:${map.width}x${map.height}:`;
     const sig = base + map.zones.map(z => `${z.id}@${z.x},${z.y}`).join('|');
-    if (sig !== this.mapSignature) {
+    // Talar solo quita un árbol; si vuelve alguno (otra partida) se repinta.
+    const felled = new Set((map.cleared ?? []).map(([x, y]) => `${x},${y}`));
+    const regrown = [...this.stumps.keys()].some(key => !felled.has(key));
+    if (sig !== this.mapSignature || regrown) {
       const changedWorld = !this.mapSignature.startsWith(base);
       this.rebuildMap(map);
       this.mapSignature = sig;
-      if (changedWorld) this.recenterMap();
+      if (changedWorld) {
+        this.clearFauna();
+        this.seenTick = -1;
+        this.lightReady = false;
+        this.recenterMap();
+      }
+    } else {
+      this.syncClearings(map, true);
     }
+    this.syncDemolitions(state);
 
     // Update resource node counters
     map.resource_nodes.forEach((node) => {
@@ -378,31 +502,15 @@ export class VillageScene extends Phaser.Scene {
       }
     });
 
-    // Update day/night + weather/season lighting target
-    const phaseStyle = DAY_NIGHT_STYLES[state.clock.day_phase] ?? DAY_NIGHT_STYLES.morning;
     this.currentWeather = state.environment?.weather ?? 'sunny';
     this.currentSeason = state.environment?.season ?? 'spring';
 
-    let tintColor = phaseStyle.color;
-    let tintAlpha = phaseStyle.alpha;
-    if (this.currentWeather === 'storm') {
-      tintColor = 0x16243b;
-      tintAlpha = Math.max(tintAlpha, 0.28);
-    } else if (this.currentWeather === 'rain') {
-      tintColor = 0x263f5c;
-      tintAlpha = Math.max(tintAlpha, 0.16);
-    } else if (this.currentWeather === 'heatwave' && state.clock.day_phase !== 'night') {
-      tintColor = 0xf59e0b;
-      tintAlpha = Math.max(tintAlpha, 0.11);
-    } else if (this.currentSeason === 'winter' && state.clock.day_phase !== 'night') {
-      tintColor = 0xcfe8ff;
-      tintAlpha = Math.max(tintAlpha, 0.08);
-    }
-
-    this.targetTintColor = tintColor;
-    this.targetTintAlpha = tintAlpha;
-    this.targetGlowAlpha =
-      this.currentWeather === 'storm' ? Math.max(phaseStyle.glowAlpha, 0.55) : phaseStyle.glowAlpha;
+    this.measureTick(state.clock.tick);
+    this.syncLightClock(state.clock);
+    // Tras cargar una partida o volver a la pestaña no hay golpes que contar.
+    const elapsed = state.clock.tick - this.seenTick;
+    this.showDamage = this.seenTick >= 0 && elapsed >= 0 && elapsed <= 10;
+    this.seenTick = state.clock.tick;
 
     // Sync villagers
     const seenIds = new Set<string>();
@@ -415,19 +523,271 @@ export class VillageScene extends Phaser.Scene {
     this.villagerVisuals.forEach((vis, id) => {
       if (!seenIds.has(id)) {
         vis.container.destroy();
+        vis.overlay.destroy();
         this.villagerVisuals.delete(id);
       }
     });
 
+    this.syncAnimals(state.animals ?? []);
+
     // Active construction scaffolding
     this.syncConstructionOverlay(state.politics?.active_construction ?? null);
+  }
+
+  private syncLightClock(clock: WorldClock): void {
+    const minutes = clock.hour * 60 + clock.minute;
+    // Diferencia por el camino corto, para cruzar la medianoche hacia delante.
+    const gap = ((minutes - this.lightMinutes + DAY_MINUTES * 1.5) % DAY_MINUTES) - DAY_MINUTES / 2;
+    this.clockMinutes = minutes;
+    if (!this.lightReady || Math.abs(gap) > 60) {
+      // Primera carga, partida cargada o salto grande: sin transición.
+      this.lightMinutes = minutes;
+      this.lightSpeed = 0;
+      this.weatherTint = this.weatherTarget();
+      this.lightReady = true;
+    } else {
+      this.lightSpeed = gap / (this.tickMs * 1.12);
+    }
+  }
+
+  private weatherTarget(): VillageScene['weatherTint'] {
+    const tint = (color: number, floor: number, weight = 1, glow = 0) =>
+      ({ r: color >> 16, g: (color >> 8) & 255, b: color & 255, floor, weight, glow });
+    if (this.currentWeather === 'storm') return tint(0x16243b, .28, 1, .55);
+    if (this.currentWeather === 'rain') return tint(0x263f5c, .16);
+    // El calor y el invierno solo tiñen mientras hay luz.
+    const daylight = 1 - Math.min(1, lightAt(this.lightMinutes).glow / .92);
+    if (this.currentWeather === 'heatwave') return tint(0xf59e0b, .11, daylight);
+    if (this.currentSeason === 'winter') return tint(0xcfe8ff, .08, daylight);
+    // Al despejar conserva el color mientras se desvanece.
+    return { ...this.weatherTint, floor: 0, weight: 0, glow: 0 };
+  }
+
+  private updateLighting(dt: number): void {
+    if (!this.lightingOverlay || !this.lightReady) return;
+    if (!this.latestState?.clock.paused && this.lightSpeed !== 0) {
+      const gap = ((this.clockMinutes - this.lightMinutes + DAY_MINUTES * 1.5) % DAY_MINUTES)
+        - DAY_MINUTES / 2;
+      const step = this.lightSpeed * dt;
+      if (Math.abs(step) >= Math.abs(gap)) {
+        this.lightMinutes = this.clockMinutes;
+        this.lightSpeed = 0;
+      } else {
+        this.lightMinutes = (this.lightMinutes + step + DAY_MINUTES) % DAY_MINUTES;
+      }
+    }
+
+    const target = this.weatherTarget();
+    const ease = 1 - Math.exp(-dt / WEATHER_FADE_MS);
+    const weather = this.weatherTint;
+    for (const key of ['r', 'g', 'b', 'floor', 'weight', 'glow'] as const) {
+      weather[key] += (target[key] - weather[key]) * ease;
+    }
+
+    const light = lightAt(this.lightMinutes);
+    const mix = (a: number, b: number) => a + (b - a) * weather.weight;
+    const color = Phaser.Display.Color.GetColor(
+      Math.round(mix(light.r, weather.r)),
+      Math.round(mix(light.g, weather.g)),
+      Math.round(mix(light.b, weather.b)),
+    );
+    this.lightingOverlay.setFillStyle(color, mix(light.alpha, Math.max(light.alpha, weather.floor)));
+    this.lightingOverlay.setPosition(this.cameras.main.width / 2, this.cameras.main.height / 2);
+
+    const glow = Math.max(light.glow, weather.glow);
+    for (const sprite of this.glowSprites) sprite.setAlpha(glow);
+  }
+
+  private syncAnimals(animals: Animal[]): void {
+    const seen = new Set<string>();
+    for (const animal of animals) {
+      seen.add(animal.id);
+      this.upsertAnimal(animal);
+    }
+    // Los que ya no están se desvanecen en update().
+    this.animalVisuals.forEach((vis, id) => {
+      if (!seen.has(id)) vis.leaving = true;
+    });
+  }
+
+  private upsertAnimal(animal: Animal): void {
+    const targetX = (animal.position.x + .5) * TILE_SIZE;
+    const targetY = (animal.position.y + .5) * TILE_SIZE;
+    const top = FEET_Y - animalSize(animal.species).h * SPRITE_SCALE;
+
+    let vis = this.animalVisuals.get(animal.id);
+    if (!vis) {
+      const frameKeys = ensureAnimalTextures(this, animal.species);
+      const container = this.add.container(targetX, targetY).setAlpha(0);
+      const overlay = this.add.container(targetX, targetY).setAlpha(0);
+      const sprite = this.add.image(0, FEET_Y, frameKeys[0]).setOrigin(.5, 1).setScale(SPRITE_SCALE);
+      const healthBar = this.add.graphics().setPosition(0, top - 4);
+      const danger = this.add.image(0, top - 13, 'prop-danger').setVisible(false);
+      const nameText = this.createCrispText(0, 13, SPECIES_LABELS[animal.species] ?? animal.species, {
+        fontFamily: '"Nunito Sans Variable", "Segoe UI", sans-serif',
+        fontSize: '12px',
+        fontStyle: 'bold',
+        color: '#e8f0d8',
+        stroke: '#273036',
+        strokeThickness: 4,
+      }).setOrigin(.5, 0).setVisible(false);
+      container.add(sprite);
+      overlay.add([healthBar, danger, nameText]);
+      vis = {
+        species: animal.species, container, overlay, sprite, frameKeys, healthBar, danger, nameText,
+        targetX, targetY, walkSpeed: 0, health: animal.health, healthRatio: 1, hurtMs: 0, leaving: false,
+      };
+      this.animalVisuals.set(animal.id, vis);
+    }
+
+    this.takeHit(animal.id, vis, animal.health, vis.container.y + top);
+    this.retarget(vis, targetX, targetY);
+    vis.leaving = false;
+    vis.danger.setVisible(animal.state === 'hunting');
+    this.drawHealthBar(vis, animal.health / (animal.max_health || 1));
+  }
+
+  private clearFauna(): void {
+    this.animalVisuals.forEach((vis) => {
+      vis.container.destroy();
+      vis.overlay.destroy();
+    });
+    this.animalVisuals.clear();
+    this.damageNumbers.forEach((n) => n.text.destroy());
+    this.damageNumbers.clear();
+    this.hoveredAnimalId = null;
+  }
+
+  private retarget(mover: Mover, targetX: number, targetY: number): void {
+    if (mover.targetX !== targetX || mover.targetY !== targetY) {
+      const distance = Math.hypot(targetX - mover.container.x, targetY - mover.container.y);
+      if (distance > TELEPORT_DISTANCE) mover.container.setPosition(targetX, targetY);
+      // Slightly slower than the server, so a late message does not stop the walk.
+      mover.walkSpeed = distance / (this.tickMs * 1.12);
+    }
+    mover.targetX = targetX;
+    mover.targetY = targetY;
+  }
+
+  /** Si la vida ha bajado, destello, sacudida y el daño acumulado del tick. */
+  private takeHit(id: string, mover: Mover, health: number, y: number): void {
+    const damage = Math.round(mover.health - health);
+    mover.health = health;
+    if (!this.showDamage || damage < 1) return;
+    mover.hurtMs = HURT_MS;
+
+    const tick = this.seenTick;
+    let number = this.damageNumbers.get(id);
+    if (number && number.tick === tick) {
+      number.total += damage;
+      this.setCrispTextContent(number.text, `-${number.total}`);
+      return;
+    }
+    number?.text.destroy();
+    const text = this.createCrispText(mover.container.x, y, `-${damage}`, {
+      fontFamily: 'ui-monospace, monospace',
+      fontSize: '14px',
+      fontStyle: 'bold',
+      color: '#ffb4a8',
+      stroke: '#3b1420',
+      strokeThickness: 4,
+    }).setOrigin(.5, 1).setDepth(3000);
+    this.damageNumbers.set(id, { text, tick, total: damage, age: 0, y });
+  }
+
+  private drawHealthBar(mover: Mover, ratio: number): void {
+    const value = Phaser.Math.Clamp(ratio, 0, 1);
+    if (value === mover.healthRatio) return;
+    mover.healthRatio = value;
+    mover.healthBar.clear();
+    if (value >= 1) return;
+    mover.healthBar.fillStyle(0x241626, .9).fillRect(-11, -2, 22, 5);
+    mover.healthBar.fillStyle(value >= .6 ? 0x76d9a3 : value >= .3 ? 0xf0b24b : 0xff6b6b, 1)
+      .fillRect(-10, -1, Math.max(1, Math.round(20 * value)), 3);
+  }
+
+  /** Un paso hacia la casilla del servidor, con su animación y los efectos del golpe. */
+  private stepMover(mover: Mover, delta: number): boolean {
+    const dx = mover.targetX - mover.container.x;
+    const dy = mover.targetY - mover.container.y;
+    const dist = Math.hypot(dx, dy);
+    const moving = dist > 0.6;
+
+    if (moving) {
+      const step = Math.min(1, mover.walkSpeed * delta / dist);
+      mover.container.x += dx * step;
+      mover.container.y += dy * step;
+      mover.sprite.setTexture(mover.frameKeys[this.animFrame === 0 ? 1 : 2]);
+      if (Math.abs(dx) > 1) mover.sprite.setFlipX(dx < 0);
+    } else {
+      mover.container.x = mover.targetX;
+      mover.container.y = mover.targetY;
+      mover.sprite.setTexture(mover.frameKeys[0]);
+    }
+
+    if (mover.hurtMs > 0) {
+      if (!this.latestState?.clock.paused) mover.hurtMs -= Math.min(delta, 100);
+      mover.sprite.setTint(0xff7b72);
+      mover.sprite.x = reducedMotion() ? 0 : Math.sin(mover.hurtMs * .09) * 1.8;
+    } else {
+      mover.sprite.clearTint();
+      mover.sprite.x = 0;
+    }
+    mover.container.setDepth(groundDepth(mover.container.y));
+    mover.overlay.setPosition(mover.container.x, mover.container.y).setDepth(100 + mover.container.y);
+    return moving;
+  }
+
+  private updateAnimals(delta: number, dt: number): void {
+    const zoom = this.cameras.main.zoom;
+    const scale = Phaser.Math.Clamp(1 / zoom, .5, 1.32);
+    this.animalVisuals.forEach((vis, id) => {
+      this.stepMover(vis, delta);
+      const alpha = Phaser.Math.Clamp(vis.container.alpha + (vis.leaving ? -dt : dt) / 450, 0, 1);
+      vis.container.setAlpha(alpha);
+      vis.overlay.setAlpha(alpha);
+      if (vis.leaving && alpha === 0) {
+        vis.container.destroy();
+        vis.overlay.destroy();
+        this.animalVisuals.delete(id);
+        return;
+      }
+      vis.nameText.setScale(scale).setVisible(id === this.hoveredAnimalId || zoom >= ANIMAL_NAME_ZOOM);
+    });
+  }
+
+  private updateDamageNumbers(dt: number): void {
+    if (this.latestState?.clock.paused) return;
+    const rise = reducedMotion() ? 0 : 20;
+    this.damageNumbers.forEach((number, id) => {
+      number.age += dt;
+      const t = number.age / DAMAGE_MS;
+      if (t >= 1) {
+        number.text.destroy();
+        this.damageNumbers.delete(id);
+        return;
+      }
+      number.text.setY(number.y - rise * t).setAlpha(Math.min(1, 2 - 2 * t));
+    });
+  }
+
+  /** Learns the real pace of the server so that each step lasts until the next one. */
+  private measureTick(tick: number): void {
+    if (tick === this.lastTick) return;
+    const now = performance.now();
+    const sample = (now - this.lastTickAt) / (tick - this.lastTick);
+    if (this.lastTick >= 0 && sample > 30 && sample < 2500) {
+      this.tickMs += (sample - this.tickMs) * .3;
+    }
+    this.lastTick = tick;
+    this.lastTickAt = now;
   }
 
   private syncConstructionOverlay(project: ConstructionProject | null): void {
     if (!this.constructionContainer) return;
     const active = project && !project.completed ? project : null;
     const sig = active
-      ? `${active.id}:${active.x},${active.y}:${active.wood_have}/${active.wood_needed}:${active.stone_have}/${active.stone_needed}`
+      ? `${active.id}:${active.x},${active.y}:${active.wood_have}/${active.wood_needed}:${active.stone_have}/${active.stone_needed}:${active.demolition_work}`
       : '';
     if (sig === this.constructionSig) return;
     this.constructionSig = sig;
@@ -456,6 +816,101 @@ export class VillageScene extends Phaser.Scene {
       }
     ).setOrigin(0.5, 0.5);
     this.constructionContainer.add([img, label]);
+    this.constructionContainer.setDepth(groundDepth((active.y + active.height) * TILE_SIZE));
+  }
+
+  /** Tocón en cada casilla talada; al talar en directo, el árbol cae antes de irse. */
+  private syncClearings(map: WorldMap, animate: boolean): void {
+    for (const [x, y] of map.cleared ?? []) {
+      const key = `${x},${y}`;
+      if (this.stumps.has(key) || map.tiles[y]?.[x] !== 'grass') continue;
+      if (!this.textures.exists('prop-stump')) {
+        const texture = this.textures.createCanvas('prop-stump', STUMP_SIZE, STUMP_SIZE);
+        if (!texture) return;
+        paintStump(texture.getContext());
+        texture.refresh();
+        texture.setFilter(Phaser.Textures.FilterMode.NEAREST);
+      }
+      this.stumps.set(key, this.add.image((x + .5) * TILE_SIZE, (y + .5) * TILE_SIZE, 'prop-stump')
+        .setScale(2).setDepth(1));
+
+      const tree = this.treeByTile.get(key);
+      if (!tree) continue;
+      this.treeByTile.delete(key);
+      this.trees = this.trees.filter(t => t !== tree);
+      this.standingProps = this.standingProps.filter(t => t !== tree);
+      if (!animate || reducedMotion()) {
+        tree.destroy();
+      } else {
+        this.tweens.add({
+          targets: tree, angle: x % 2 ? 85 : -85, alpha: 0, duration: 700, ease: 'Quad.easeIn',
+          onComplete: () => tree.destroy(),
+        });
+      }
+    }
+  }
+
+  /** Cartel y barra de los derribos empezados. */
+  private syncDemolitions(state: WorldState): void {
+    if (!this.demolitionLayer) return;
+    const project = state.politics?.active_construction;
+    const sites = [
+      ...state.world_map.zones,
+      ...(project && !project.completed ? [project] : []),
+    ].filter(site => site.demolition_work > 0);
+    const sig = sites.map(s => `${s.id}@${s.x},${s.y}:${s.demolition_work}`).join('|');
+    if (sig === this.demolitionSig) return;
+    this.demolitionSig = sig;
+    this.demolitionLayer.removeAll(true);
+    for (const site of sites) {
+      const cx = (site.x + site.width / 2) * TILE_SIZE;
+      const cy = (site.y + site.height) * TILE_SIZE + 4;
+      const done = Math.min(1, site.demolition_work / DEMOLISH_WORK);
+      const label = this.createCrispText(cx, cy + 14,
+        `Derribando: ${site.name} (${site.demolition_work}/${DEMOLISH_WORK})`, {
+          fontFamily: '"Nunito Sans Variable", "Segoe UI", sans-serif',
+          fontSize: '12px',
+          fontStyle: 'bold',
+          color: '#ffb4a8',
+          backgroundColor: 'rgba(20, 22, 35, 0.86)',
+          padding: { x: 6, y: 2 },
+        }).setOrigin(.5, .5);
+      const bar = this.add.graphics();
+      bar.fillStyle(0x141623, .86).fillRect(cx - 26, cy, 52, 6);
+      bar.fillStyle(0xff8b89, 1).fillRect(cx - 25, cy + 1, 50 * done, 4);
+      this.demolitionLayer.add([bar, label]);
+    }
+  }
+
+  private plantTree({ kind, x, y, tile }: TreePlacement): void {
+    const key = `tree-${kind}`;
+    if (!this.textures.exists(key)) {
+      const texture = this.textures.createCanvas(key, TREE_SIZE, TREE_SIZE);
+      if (!texture) return;
+      paintTree(texture.getContext(), kind);
+      texture.refresh();
+      texture.setFilter(Phaser.Textures.FilterMode.NEAREST);
+    }
+    const tree = this.add.image(x * 2, y * 2, key).setScale(2)
+      .setOrigin(TREE_FOOT.x / TREE_SIZE, TREE_FOOT.y / TREE_SIZE)
+      .setDepth(groundDepth(y * 2));
+    this.trees.push(tree);
+    this.standingProps.push(tree);
+    if (tile) this.treeByTile.set(tile, tree);
+  }
+
+  /** Thins the foliage in front of a villager instead of hiding them. */
+  private revealBehindTrees(dt: number): void {
+    const people: Mover[] = [...this.villagerVisuals.values()].filter(v => !v.indoors);
+    people.push(...this.animalVisuals.values());
+    for (const tree of this.trees) {
+      const covers = people.some(({ container: { x, y } }) =>
+        Math.abs(x - tree.x) < 24 && y < tree.y && y > tree.y - 58);
+      const target = covers ? .5 : 1;
+      if (tree.alpha !== target) {
+        tree.setAlpha(Phaser.Math.Clamp(tree.alpha + (covers ? -dt : dt) / 400, .5, 1));
+      }
+    }
   }
 
   private rebuildMap(map: WorldMap): void {
@@ -463,6 +918,12 @@ export class VillageScene extends Phaser.Scene {
     this.mapLayer.removeAll(true);
     this.buildingLayer.removeAll(true);
     this.glowSprites.forEach((g) => g.destroy());
+    this.standingProps.forEach((prop) => prop.destroy());
+    this.standingProps = [];
+    this.trees = [];
+    this.treeByTile.clear();
+    this.stumps.forEach((stump) => stump.destroy());
+    this.stumps.clear();
     this.waterTiles = [];
     this.glowSprites = [];
     this.zoneLabels = [];
@@ -478,11 +939,12 @@ export class VillageScene extends Phaser.Scene {
     if (this.textures.exists(key)) this.textures.remove(key);
     const texture = this.textures.createCanvas(key, (worldW + 2*margin)/2, (worldH + 2*margin)/2);
     if (texture) {
-      paintLandscape(texture.getContext(), map);
+      paintLandscape(texture.getContext(), map).forEach(tree => this.plantTree(tree));
       texture.refresh();
       texture.setFilter(Phaser.Textures.FilterMode.NEAREST);
       this.mapLayer.add(this.add.image(-margin, -margin, key).setOrigin(0).setScale(2));
     }
+    this.syncClearings(map, false);
 
     for (let y = 0; y < map.height; y++) {
       for (let x = 0; x < map.width; x++) {
@@ -500,8 +962,8 @@ export class VillageScene extends Phaser.Scene {
 
       if (!['plaza', 'food_source', 'resource_source'].includes(zone.zone_type)) {
         const bKey = ensureZoneBuildingTexture(this, zone);
-        const building = this.add.image(cx, cy - 5, bKey).setScale(1.09);
-        this.buildingLayer?.add(building);
+        this.standingProps.push(this.add.image(cx, cy - 5, bKey).setScale(1.09)
+          .setDepth(groundDepth((zone.y + zone.height) * TILE_SIZE)));
 
         const glow = this.add
           .image(cx, cy + 14, 'prop-glow')
@@ -513,8 +975,7 @@ export class VillageScene extends Phaser.Scene {
       }
 
       if (zone.zone_type === 'plaza') {
-        const fountain = this.add.image(cx, cy, 'prop-fountain');
-        this.buildingLayer?.add(fountain);
+        this.standingProps.push(this.add.image(cx, cy, 'prop-fountain').setDepth(groundDepth(cy + 12)));
 
         // 4 corner wrought-iron lampposts with warm night glow
         const inset = 10;
@@ -525,8 +986,7 @@ export class VillageScene extends Phaser.Scene {
           [(zone.x + zone.width) * TILE_SIZE - inset, (zone.y + zone.height) * TILE_SIZE - inset],
         ];
         corners.forEach(([lx, ly]) => {
-          const lamp = this.add.image(lx, ly - 6, 'prop-lamp');
-          this.buildingLayer?.add(lamp);
+          this.standingProps.push(this.add.image(lx, ly - 6, 'prop-lamp').setDepth(groundDepth(ly + 8)));
           const glow = this.add
             .image(lx, ly - 10, 'prop-glow')
             .setScale(0.95)
@@ -575,8 +1035,8 @@ export class VillageScene extends Phaser.Scene {
   private upsertVillager(villager: Villager, index: number): void {
     const { x, y } = villager.position;
     const targetX = (x + .5) * TILE_SIZE;
-    // The map also has walkable interior tiles. Render their occupants at the
-    // façade, preserving row order and keeping the server coordinates intact.
+    // Interior tiles are mapped to the façade, where people fade out as they go
+    // in; only their name stays. The server coordinates are kept intact.
     const building = this.latestState?.world_map.zones.find(z =>
       x >= z.x && x < z.x + z.width && y >= z.y && y < z.y + z.height &&
       !['plaza', 'food_source', 'resource_source'].includes(z.zone_type)
@@ -589,12 +1049,15 @@ export class VillageScene extends Phaser.Scene {
     if (!vis) {
       const frameKeys = ensureVillagerTextures(this, villager.id, index, villager.appearance);
 
-      const container = this.add.container(targetX, targetY).setDepth(100 + targetY);
+      const container = this.add.container(targetX, targetY).setDepth(groundDepth(targetY));
+      const overlay = this.add.container(targetX, targetY).setDepth(100 + targetY);
       const selectRing = this.add
         .image(0, 6, 'prop-select')
         .setVisible(villager.id === this.selectedVillagerId);
 
-      const sprite = this.add.image(0, -6, frameKeys[0]).setScale(1.45);
+      const sprite = this.add.image(0, -6, frameKeys[0]).setScale(SPRITE_SCALE).setAlpha(building ? 0 : 1);
+      const weapon = this.add.image(9, -1, 'prop-weapon').setVisible(false);
+      const healthBar = this.add.graphics().setPosition(0, -24);
 
       const nameText = this.createCrispText(0, 13, villager.name.split(' ')[0], {
         fontFamily: '"Nunito Sans Variable", "Segoe UI", sans-serif',
@@ -631,11 +1094,20 @@ export class VillageScene extends Phaser.Scene {
         .setVisible(false)
         .setDepth(350);
 
-      container.add([selectRing, sprite, nameText, activityText, speechContainer]);
+      container.add([selectRing, sprite, weapon]);
+      overlay.add([healthBar, nameText, activityText, speechContainer]);
 
       vis = {
         container,
+        overlay,
         sprite,
+        weapon,
+        armed: false,
+        recovering: villager.recovering_until_tick != null,
+        healthBar,
+        health: villager.health ?? 100,
+        healthRatio: 1,
+        hurtMs: 0,
         selectRing,
         nameText,
         activityText,
@@ -645,6 +1117,8 @@ export class VillageScene extends Phaser.Scene {
         frameKeys,
         targetX,
         targetY,
+        walkSpeed: 0,
+        indoors: !!building,
         lastSpeechShown: (villager.last_speech ?? '').trim(),
         speechStartedAt: 0,
         speechExpiresAt: 0,
@@ -654,13 +1128,23 @@ export class VillageScene extends Phaser.Scene {
       this.villagerVisuals.set(villager.id, vis);
     }
 
-    vis.targetX = targetX;
-    vis.targetY = targetY;
+    // El número sale donde estaba: quien cae aparece ya en su casa.
+    const health = villager.health ?? 100;
+    this.takeHit(villager.id, vis, health, vis.container.y - 30);
+    this.retarget(vis, targetX, targetY);
+    const recovering = villager.recovering_until_tick != null;
+    if (recovering && !vis.recovering) vis.container.setPosition(targetX, targetY);
+    vis.recovering = recovering;
+    this.drawHealthBar(vis, health / 100);
+    vis.indoors = !!building;
     vis.selectRing.setVisible(villager.id === this.selectedVillagerId);
 
     // Compact activity badge (only when busy with non-walk/wait action)
     const actionType = villager.current_action?.action;
-    const activityLabel = villager.active_conversation_with && !actionType
+    vis.armed = (actionType === 'attack' || actionType === 'hunt') && (villager.inventory.weapons ?? 0) > 0;
+    const activityLabel = recovering
+      ? 'Recuperándose'
+      : villager.active_conversation_with && !actionType
       ? 'Conversando'
       : villager.pending_decision
       ? 'Pensando...'
@@ -753,8 +1237,8 @@ export class VillageScene extends Phaser.Scene {
       } else {
         acceptedRects.push(rect);
         c.vis.speechContainer.setVisible(true);
-        // Lift speaking villager container slightly so its bubble renders cleanly above neighbors
-        c.vis.container.setDepth(320 + Math.round(c.vis.container.y));
+        // Keep the bubble above its neighbours' names
+        c.vis.overlay.setDepth(2000 + c.vis.container.y);
       }
     }
   }
@@ -767,7 +1251,7 @@ export class VillageScene extends Phaser.Scene {
     const scale = Phaser.Math.Clamp(1 / zoom, .72, 1.32);
     villagers.forEach(([, v]) => {
       const { x, y } = v.container;
-      occupied.push(new Phaser.Geom.Rectangle(x-12, y-25, 24, 36));
+      if (!v.indoors) occupied.push(new Phaser.Geom.Rectangle(x-12, y-25, 24, 36));
       if (v.speechContainer.visible) {
         occupied.push(new Phaser.Geom.Rectangle(x-v.bubbleWidth/2, y-33-v.bubbleHeight, v.bubbleWidth, v.bubbleHeight));
       }
@@ -808,36 +1292,29 @@ export class VillageScene extends Phaser.Scene {
       this.animFrame = (this.animFrame + 1) % 2;
     }
 
-    // Interpolate villagers smoothly toward authoritative server tile position
-    const lerpFactor = Math.min(1, dt * 0.012);
+    // Walk at a steady pace toward the authoritative server tile
     const now = this.time.now;
 
     this.villagerVisuals.forEach((vis) => {
-      const dx = vis.targetX - vis.container.x;
-      const dy = vis.targetY - vis.container.y;
-      const dist = Math.hypot(dx, dy);
-
-      if (dist > 0.6) {
-        vis.container.x += dx * lerpFactor;
-        vis.container.y += dy * lerpFactor;
-        const walkFrame = this.animFrame === 0 ? 1 : 2;
-        vis.sprite.setTexture(vis.frameKeys[walkFrame]);
-        if (Math.abs(dx) > 1) {
-          vis.sprite.setFlipX(dx < 0);
-        }
-      } else {
-        vis.container.x = vis.targetX;
-        vis.container.y = vis.targetY;
-        vis.sprite.setTexture(vis.frameKeys[0]);
-      }
+      const dist = Math.hypot(vis.targetX - vis.container.x, vis.targetY - vis.container.y);
+      const moving = this.stepMover(vis, delta);
 
       // Slight idle movement keeps figures legible against busy scenery.
-      const moving = dist > 0.6;
       vis.sprite.y = !moving && !this.latestState?.clock.paused
         ? -6 + Math.round(Math.sin(now * .003 + vis.targetX) * .6) : -6;
-      vis.container.setDepth(100 + Math.round(vis.container.y));
+      const entered = vis.indoors && dist < TILE_SIZE / 2;
+      vis.sprite.setAlpha(Phaser.Math.Clamp(vis.sprite.alpha + (entered ? -dt : dt) / 220, 0, 1));
+      const outside = vis.sprite.alpha > .5;
+      vis.healthBar.setVisible(outside);
+      const side = vis.sprite.flipX ? -1 : 1;
+      vis.weapon.setVisible(vis.armed && outside)
+        .setPosition(vis.sprite.x + 10 * side, vis.sprite.y + 4)
+        .setAngle(35 * side);
     });
 
+    this.updateAnimals(delta, dt);
+    this.updateDamageNumbers(dt);
+    this.revealBehindTrees(dt);
     this.updateSpeechBubbleVisibility(now);
     this.updateNameplates();
     this.drawRelationshipGraph();
@@ -854,24 +1331,7 @@ export class VillageScene extends Phaser.Scene {
       }
     }
 
-    // Smooth day/night lighting tint & warm lantern glow
-    if (this.lightingOverlay) {
-      this.currentTintAlpha += (this.targetTintAlpha - this.currentTintAlpha) * 0.04;
-      if (this.currentTintColor !== this.targetTintColor) {
-        this.currentTintColor = this.targetTintColor;
-      }
-      this.lightingOverlay.setFillStyle(this.currentTintColor, this.currentTintAlpha);
-      this.lightingOverlay.setPosition(
-        this.cameras.main.width / 2,
-        this.cameras.main.height / 2
-      );
-    }
-
-    for (let i = 0; i < this.glowSprites.length; i += 1) {
-      const g = this.glowSprites[i];
-      const nextA = g.alpha + (this.targetGlowAlpha - g.alpha) * 0.04;
-      g.setAlpha(nextA);
-    }
+    this.updateLighting(dt);
 
     this.updateWeatherEffects(dt);
   }
@@ -950,7 +1410,14 @@ export class VillageScene extends Phaser.Scene {
   private drawRelationshipGraph(): void {
     if (!this.relationshipGfx) return;
     this.relationshipGfx.clear();
-    if (!this.showRelationships || this.relationships.length === 0) return;
+    if (!this.showRelationships) return;
+
+    const partners = new Map<string, [string, string]>();
+    for (const v of this.latestState?.villagers ?? []) {
+      if (!v.partner_id) continue;
+      const pair: [string, string] = v.id < v.partner_id ? [v.id, v.partner_id] : [v.partner_id, v.id];
+      partners.set(pair.join('|'), pair);
+    }
 
     // Deduplicate undirected pairs and average affinity
     const pairs = new Map<string, { a: string; b: string; affinity: number; count: number }>();
@@ -970,7 +1437,8 @@ export class VillageScene extends Phaser.Scene {
       }
     }
 
-    pairs.forEach(({ a, b, affinity }) => {
+    pairs.forEach(({ a, b, affinity }, key) => {
+      if (partners.has(key)) return;
       const visA = this.villagerVisuals.get(a);
       const visB = this.villagerVisuals.get(b);
       if (!visA || !visB) return;
@@ -997,5 +1465,28 @@ export class VillageScene extends Phaser.Scene {
       this.relationshipGfx!.lineTo(visB.container.x, visB.container.y - 2);
       this.relationshipGfx!.strokePath();
     });
+
+    partners.forEach(([a, b]) => this.drawPartnerLink(a, b));
+  }
+
+  /** Doble trazo y un corazón en medio: la pareja se distingue sin depender del color. */
+  private drawPartnerLink(a: string, b: string): void {
+    const gfx = this.relationshipGfx!;
+    const visA = this.villagerVisuals.get(a);
+    const visB = this.villagerVisuals.get(b);
+    if (!visA || !visB) return;
+    const selected = this.selectedVillagerId;
+    const alpha = selected && selected !== a && selected !== b ? .22 : .95;
+    const { x: ax, y: ay } = visA.container;
+    const { x: bx, y: by } = visB.container;
+    gfx.lineStyle(6, 0xff7ab6, alpha).lineBetween(ax, ay - 2, bx, by - 2);
+    gfx.lineStyle(2, 0x3b1a30, alpha).lineBetween(ax, ay - 2, bx, by - 2);
+    const x = (ax + bx) / 2;
+    const y = (ay + by) / 2 - 2;
+    gfx.fillStyle(0x3b1a30, alpha).fillCircle(x, y, 9);
+    gfx.fillStyle(0xff9ac8, alpha)
+      .fillCircle(x - 2.6, y - 1.5, 3.2)
+      .fillCircle(x + 2.6, y - 1.5, 3.2)
+      .fillTriangle(x - 5.6, y - .4, x + 5.6, y - .4, x, y + 5.6);
   }
 }

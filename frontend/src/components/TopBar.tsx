@@ -51,6 +51,13 @@ export function TopBar({
     };
   }, [inventoryOpen]);
 
+  // Otros paneles piden aquí el diálogo de acceso
+  useEffect(() => {
+    const open = () => dialog.current?.showModal();
+    window.addEventListener('aldea:login', open);
+    return () => window.removeEventListener('aldea:login', open);
+  }, []);
+
   const metrics = world?.inference_metrics;
   const demo = metrics?.mode === 'demo' || metrics?.status === 'demo_mode';
   const model = !metrics ? 'Conectando…' : demo ? 'Modo demo' :

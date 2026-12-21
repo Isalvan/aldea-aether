@@ -21,10 +21,40 @@ const leaves = [
   ['#704036', '#b75535', '#d77436', '#f59339', '#ffbf54'],
 ];
 
-export function paintLandscape(ctx: Brush, map: WorldMap): void {
-  const rand = randomSource(map.seed);
-  const W = map.width * T, H = map.height * T;
-  const margin = FOREST_MARGIN * T;
+/** A tree the scene draws as its own sprite, so people can walk behind it. */
+export interface TreePlacement {
+  kind: string;
+  /** Foot of the trunk, in landscape pixels from the map origin. */
+  x: number;
+  y: number;
+  /** Casilla "x,y" de los árboles que se pueden talar. */
+  tile?: string;
+}
+
+export const STUMP_SIZE = 16;
+
+export function paintStump(ctx: Brush): void {
+  const { box, oval } = brushes(ctx, randomSource(1));
+  oval(9, 12, 6, 2, '#2e553d5c');
+  box(5, 8, 7, 4, '#6a432f');
+  box(3, 11, 3, 1, '#604035');
+  box(11, 11, 3, 1, '#604035');
+  oval(8, 8, 3, 2, '#d49557');
+  box(7, 8, 3, 1, '#924321');
+}
+
+export const TREE_SIZE = 40;
+export const TREE_FOOT = { x: 18, y: 33 };
+
+/** Paints one tree kind, such as "pine:2" or "oak:1:0", on a TREE_SIZE canvas. */
+export function paintTree(ctx: Brush, kind: string): void {
+  const [type, a, b] = kind.split(':');
+  const { oak, pine } = brushes(ctx, randomSource(Number(a) * 7919 + Number(b ?? 0) * 104729 + 17));
+  if (type === 'pine') pine(TREE_FOOT.x, TREE_FOOT.y);
+  else oak(TREE_FOOT.x, TREE_FOOT.y, leaves[Number(a)], type === 'fruit');
+}
+
+function brushes(ctx: Brush, rand: (max: number) => number) {
   const box = (x: number, y: number, w: number, h: number, color: string) => {
     ctx.fillStyle = color;
     ctx.fillRect(Math.floor(x), Math.floor(y), w, h);
@@ -33,32 +63,6 @@ export function paintLandscape(ctx: Brush, map: WorldMap): void {
     for (let dy = -ry; dy <= ry; dy++) {
       const dx = Math.round(rx * Math.sqrt(1 - (dy / (ry + 0.4)) ** 2));
       box(x - dx, y + dy, dx * 2 + 1, 1, color);
-    }
-  };
-  const tuft = (x: number, y: number) => {
-    box(x - 2, y, 4, 1, '#66a747');
-    box(x, y - 2, 1, 2, '#579a4e');
-    box(x - 2, y - 1, 1, 1, '#69ab43');
-    box(x + 2, y - 1, 1, 1, '#c2da60');
-    box(x - 1, y - 2, 1, 2, '#b8de5e');
-  };
-  const flowers = (x: number, y: number, color: string) => {
-    for (let i = 0; i < 4; i++) {
-      const a = x + rand(10) - 5, b = y + rand(7) - 3;
-      box(a, b + 1, 1, 2, '#448542');
-      box(a - 1, b + 2, 3, 1, '#5d9c40');
-      box(a - 1, b, 3, 1, color);
-      box(a, b - 1, 1, 1, '#fffaad');
-      box(a, b + 1, 1, 1, '#f7a73e');
-    }
-  };
-  const shrub = (x: number, y: number, c: string[]) => {
-    oval(x + 1, y + 1, 7, 2, '#447d46');
-    oval(x, y - 1, 6, 3, c[0]);
-    for (const [a, b] of [[-3,-2],[2,-3],[0,-4],[-1,-1],[4,-1]]) {
-      oval(x + a, y + b, 2, 2, c[2]);
-      box(x + a - 1, y + b - 2, 3, 1, c[3]);
-      box(x + a - 1, y + b - 1, 1, 1, c[4]);
     }
   };
   const oak = (x: number, y: number, c: string[], fruit = false) => {
@@ -108,6 +112,51 @@ export function paintLandscape(ctx: Brush, map: WorldMap): void {
         if (j > 2) box(x - r, b - j, r + rand(3), 1, '#348659');
         if (j > 2 && j % 3 !== 0) box(x - r, b - j, rand(3) + 1, 1, '#72b751');
       }
+    }
+  };
+  return { box, oval, oak, pine };
+}
+
+export function paintLandscape(ctx: Brush, map: WorldMap): TreePlacement[] {
+  let source = randomSource(map.seed);
+  const rand = (max: number) => source(max);
+  // Cada casilla y cada zona tienen su azar: al repintar tras un derribo nada se mueve.
+  const reseed = (x: number, y: number) => {
+    source = randomSource((map.seed ^ Math.imul(x * 1009 + y + 1, 2654435761)) >>> 0);
+    source(2);
+  };
+  const felled = new Set((map.cleared ?? []).map(([x, y]) => `${x},${y}`));
+  const W = map.width * T, H = map.height * T;
+  const margin = FOREST_MARGIN * T;
+  const { box, oval, oak, pine } = brushes(ctx, rand);
+  const trees: TreePlacement[] = [];
+  const plantOak = (x: number, y: number, palette: number, type = 'oak') =>
+    trees.push({ kind: `${type}:${palette}:${rand(2)}`, x, y });
+  const plantPine = (x: number, y: number) => trees.push({ kind: `pine:${rand(3)}`, x, y });
+  const tuft = (x: number, y: number) => {
+    box(x - 2, y, 4, 1, '#66a747');
+    box(x, y - 2, 1, 2, '#579a4e');
+    box(x - 2, y - 1, 1, 1, '#69ab43');
+    box(x + 2, y - 1, 1, 1, '#c2da60');
+    box(x - 1, y - 2, 1, 2, '#b8de5e');
+  };
+  const flowers = (x: number, y: number, color: string) => {
+    for (let i = 0; i < 4; i++) {
+      const a = x + rand(10) - 5, b = y + rand(7) - 3;
+      box(a, b + 1, 1, 2, '#448542');
+      box(a - 1, b + 2, 3, 1, '#5d9c40');
+      box(a - 1, b, 3, 1, color);
+      box(a, b - 1, 1, 1, '#fffaad');
+      box(a, b + 1, 1, 1, '#f7a73e');
+    }
+  };
+  const shrub = (x: number, y: number, c: string[]) => {
+    oval(x + 1, y + 1, 7, 2, '#447d46');
+    oval(x, y - 1, 6, 3, c[0]);
+    for (const [a, b] of [[-3,-2],[2,-3],[0,-4],[-1,-1],[4,-1]]) {
+      oval(x + a, y + b, 2, 2, c[2]);
+      box(x + a - 1, y + b - 2, 3, 1, c[3]);
+      box(x + a - 1, y + b - 1, 1, 1, c[4]);
     }
   };
   const boulder = (x: number, y: number, r: number) => {
@@ -204,20 +253,18 @@ export function paintLandscape(ctx: Brush, map: WorldMap): void {
     for (let x = 0; x < map.width; x++) {
       const a = x*T + 8, b = y*T + 12;
       const kind = tile(x, y);
-      const edge = Math.min(x, y, map.width - 1 - x, map.height - 1 - y);
+      reseed(x, y);
       if (kind === 'tree') {
-        if (rand(4)) oak(a, b, leaves[rand(4)]);
-        else pine(a, b);
+        if (rand(4)) plantOak(a, b, rand(10) ? rand(3) : 3);
+        else plantPine(a, b);
+        trees[trees.length - 1].tile = `${x},${y}`;
       } else if (kind === 'rock') {
         boulder(a, b, 5);
         boulder(a + 5, b + 1, 3);
         tuft(a-5, b+1);
-      } else if (kind === 'grass') {
-        const clear = [tile(x,y-1), tile(x,y-2)].every(v => !v || v === 'grass' || v === 'tree');
-        if (clear && (edge === 0 || (edge < 3 && !rand(2)) || !rand(12))) {
-          if (!rand(4)) pine(a, b);
-          else oak(a, b, leaves[!rand(10) ? 3 : rand(3)]);
-        } else if (!rand(7) || !edge) {
+      } else if (kind === 'grass' && !felled.has(`${x},${y}`)) {
+        // Trees come from the server: only what people can step on is added here.
+        if (!rand(7)) {
           shrub(a, b, leaves[rand(3)]);
           if (rand(2)) flowers(a + 4, b+2, '#fff3bb');
         }
@@ -291,8 +338,8 @@ export function paintLandscape(ctx: Brush, map: WorldMap): void {
       for (let j = 12; j < h - 9; j += 17) {
         for (let i = 7; i < w; i += 15) {
           const ax = x + i + rand(6), ay = y + j + rand(6);
-          if (!rand(4)) oak(ax, ay, leaves[1]);
-          else pine(ax, ay);
+          if (!rand(4)) plantOak(ax, ay, 1);
+          else plantPine(ax, ay);
         }
       }
       for (let i = 0; i < 3; i++) {
@@ -304,7 +351,7 @@ export function paintLandscape(ctx: Brush, map: WorldMap): void {
       }
     } else if (z.id.includes('orchard') || z.name.toLowerCase().includes('manzan')) {
       for (let j = 12; j <= h; j += 18) {
-        for (let i = 9; i < w; i += 20) oak(x+i, y+j, leaves[0], true);
+        for (let i = 9; i < w; i += 20) plantOak(x+i, y+j, 0, 'fruit');
       }
     } else {
       const herbs = resource === 'herbs';
@@ -335,6 +382,7 @@ export function paintLandscape(ctx: Brush, map: WorldMap): void {
 
   map.zones.forEach(z => {
     const x = z.x*T, y = z.y*T, w = z.width*T, h = z.height*T;
+    reseed(z.x, z.y);
     if (z.zone_type === 'plaza') plaza(x, y, w, h);
     else if (z.zone_type === 'resource_source' || z.zone_type === 'food_source') {
       resourcePlot(z, x, y, w, h);
@@ -357,4 +405,5 @@ export function paintLandscape(ctx: Brush, map: WorldMap): void {
     }
   });
   ctx.restore();
+  return trees;
 }

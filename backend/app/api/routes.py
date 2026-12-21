@@ -1,4 +1,4 @@
-"""Endpoints REST y WebSocket de Mundo de IA."""
+"""Endpoints REST y WebSocket de Aldea Aether."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from app.api.guide_routes import router as guide_router
 from app.api.runtime import AppRuntime
 from app.schemas import (
     AdminInterventionRequest,
@@ -276,4 +277,5 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         await runtime.ws_manager.disconnect(websocket)
 
 
+admin.include_router(guide_router)
 router.include_router(admin)

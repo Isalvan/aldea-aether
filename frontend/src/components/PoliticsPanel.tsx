@@ -14,12 +14,15 @@ import {
   type PoliticsState,
   type RegimeType,
   type ResourceType,
+  type SocietyState,
   type Villager,
 } from '../types/world';
 import { ResourceIcon } from './ResourceIcon';
+import { SocietyCards } from './SocietyCards';
 
 interface PoliticsPanelProps {
   politics: PoliticsState | undefined;
+  society: SocietyState | undefined;
   marketPrices: Record<string, number> | undefined;
   villagers: Villager[];
   currentDay: number;
@@ -41,6 +44,7 @@ function regimeBadgeClass(regime: RegimeType): string {
 
 export function PoliticsPanel({
   politics,
+  society,
   marketPrices,
   villagers,
   currentDay,
@@ -284,7 +288,7 @@ export function PoliticsPanel({
           </div>
         ) : (
           <div className="memory-list">
-            {politics.proposals.slice(0, 8).map((prop) => (
+            {[...politics.proposals].reverse().slice(0, 8).map((prop) => (
               <div key={prop.id} className="memory-item">
                 <div className="memory-meta">
                   <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
@@ -312,6 +316,8 @@ export function PoliticsPanel({
           </div>
         )}
       </div>
+
+      <SocietyCards society={society} villagers={villagers} onSelectVillager={onSelectVillager} />
 
       {/* Precios de mercado */}
       {priceEntries.length > 0 && (

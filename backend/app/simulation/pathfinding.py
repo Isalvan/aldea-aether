@@ -4,16 +4,62 @@ from __future__ import annotations
 
 import heapq
 
-from app.schemas import Position, WorldMap
+from app.schemas import MapZone, Position, WorldMap
 from app.simulation.world_map import find_nearest_walkable, is_walkable
+
+
+OPEN_ZONES = {"plaza", "food_source", "resource_source"}
+
+
+def building_tiles(world_map: WorldMap) -> dict[tuple[int, int], MapZone]:
+    return {
+        (x, y): zone
+        for zone in world_map.zones
+        if zone.zone_type not in OPEN_ZONES
+        for y in range(zone.y, zone.y + zone.height)
+        for x in range(zone.x, zone.x + zone.width)
+    }
+
+
+def _can_step(
+    buildings: dict[tuple[int, int], MapZone],
+    allowed: set[str],
+    current: tuple[int, int],
+    neighbor: tuple[int, int],
+) -> bool:
+    """Los edificios solo se pisan si son origen o destino, y se cruzan por la fachada sur."""
+    inside, entering = buildings.get(current), buildings.get(neighbor)
+    if entering is not None and entering.id not in allowed:
+        return False
+    if inside is entering:
+        return True
+    if inside is not None and neighbor != (current[0], inside.y + inside.height):
+        return False
+    return entering is None or current == (neighbor[0], entering.y + entering.height)
 
 
 def find_path(
     world_map: WorldMap,
     start: Position,
     goal: Position,
-    max_expansions: int = 2000,
+    max_expansions: int = 4500,  # sobra para todo lo transitable del mapa
     blocked: set[tuple[int, int]] | None = None,
+) -> list[Position]:
+    """Ruta sin incluir start, o []. Rodea los edificios ajenos al trayecto."""
+    path = _search(world_map, start, goal, max_expansions, blocked, building_tiles(world_map))
+    if not path and not blocked:
+        # Una fachada tapiada por árboles o agua no debe dejar a nadie encerrado.
+        path = _search(world_map, start, goal, max_expansions, blocked, {})
+    return path
+
+
+def _search(
+    world_map: WorldMap,
+    start: Position,
+    goal: Position,
+    max_expansions: int,
+    blocked: set[tuple[int, int]] | None,
+    buildings: dict[tuple[int, int], MapZone],
 ) -> list[Position]:
     """Devuelve la secuencia de casillas (sin incluir start, incluyendo goal) o []."""
     if start == goal:
@@ -30,6 +76,7 @@ def find_path(
     goal_key = (resolved_goal.x, resolved_goal.y)
     if goal_key in blocked_set:
         return []
+    allowed = {buildings[key].id for key in (start_key, goal_key) if key in buildings}
 
     open_heap: list[tuple[int, int, tuple[int, int]]] = []
     heapq.heappush(open_heap, (start.distance_to(resolved_goal), 0, start_key))
@@ -63,6 +110,7 @@ def find_path(
                 neighbor in closed
                 or neighbor in blocked_set
                 or not is_walkable(world_map, nx, ny)
+                or not _can_step(buildings, allowed, current, neighbor)
             ):
                 continue
             tentative_g = current_g + 1

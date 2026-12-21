@@ -49,7 +49,7 @@ def complete_building(
         engine.state.politics.active_construction = None
         desc = (
             f"¡Construcción completada! {villager.name} finalizó {new_zone.name} "
-            f"({new_zone.zone_type}) en ({new_zone.x}, {new_zone.y})."
+            f"en ({new_zone.x}, {new_zone.y})."
         )
         for v in engine.state.villagers:
             v.mood = round(_clamp(v.mood + 15.0), 2)

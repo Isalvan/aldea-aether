@@ -1,4 +1,4 @@
-"""Capa HTTP REST y WebSocket de Mundo de IA."""
+"""Capa HTTP REST y WebSocket de Aldea Aether."""
 
 from app.api.routes import router
 from app.api.runtime import AppRuntime

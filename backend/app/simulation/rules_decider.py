@@ -14,8 +14,12 @@ from app.schemas import (
     WorldClock,
     WorldMap,
 )
+from app.simulation.economy import RESOURCE_NAMES
 from app.simulation.world_map import get_zone_by_id
 
+
+# Distancia a la que un recurso del bosque entra en la rutina
+WILD_REACH = 14
 
 _GREETINGS = [
     "¡Buenos días, {target}! ¿Cómo va tu jornada?",
@@ -47,9 +51,10 @@ class RuleBasedDecider:
         clock: WorldClock,
         environment: EnvironmentState | None = None,
         politics: PoliticsState | None = None,
+        civic: bool = True,
     ) -> LLMDecision:
         # -1. Participación electoral en modo demo/reglas si hay elección activa
-        if politics is not None and politics.election_active:
+        if civic and politics is not None and politics.election_active:
             if (
                 villager.id not in politics.candidates
                 and len(politics.candidates) < 3
@@ -78,6 +83,7 @@ class RuleBasedDecider:
             politics is not None
             and politics.active_construction is not None
             and not politics.active_construction.completed
+            and villager.needs.hunger >= 42  # primero se come
             and (
                 (
                     politics.active_construction.wood_have
@@ -269,6 +275,8 @@ class RuleBasedDecider:
             z
             for z in world_map.zones
             if z.zone_type in ("plaza", "work_zone", "food_source", "resource_source")
+            # Los claros del bosque quedan lejos para un paseo
+            and not z.id.startswith("wild-")
         ]
         if not candidates:
             return None
@@ -295,6 +303,11 @@ class RuleBasedDecider:
             n
             for n in world_map.resource_nodes
             if n.resource_type in allowed_types and n.amount > 0
+            # Con hambre no compensa cruzar el bosque: los claros, solo si pillan cerca
+            and not (
+                n.id.startswith("node-wild-")
+                and villager.position.distance_to(n.position) > WILD_REACH
+            )
         ]
         if not candidates:
             return None
@@ -327,7 +340,7 @@ class RuleBasedDecider:
                         trade_give_amount=1,
                         trade_receive_resource=want_res,  # type: ignore[arg-type]
                         trade_receive_amount=1,
-                        speech=f"¿Te parece si cambiamos 1 de {give_res} por 1 de {want_res}, {other.name.split()[0]}?",
-                        intention=f"Quiero intercambiar {give_res} por {want_res} con {other.name}.",
+                        speech=f"¿Te parece si cambiamos 1 de {RESOURCE_NAMES[give_res]} por 1 de {RESOURCE_NAMES[want_res]}, {other.name.split()[0]}?",
+                        intention=f"Quiero intercambiar {RESOURCE_NAMES[give_res]} por {RESOURCE_NAMES[want_res]} con {other.name}.",
                     )
         return None

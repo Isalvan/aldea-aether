@@ -17,6 +17,7 @@ import {
 } from './api/client';
 import { AdminModal } from './components/AdminModal';
 import { DailySummariesPanel } from './components/DailySummariesPanel';
+import { GuidePanel } from './components/GuidePanel';
 import { MetricsPanel } from './components/MetricsPanel';
 import { PoliticsPanel } from './components/PoliticsPanel';
 import { SavesModal, type SavesModalTab } from './components/SavesModal';
@@ -24,6 +25,7 @@ import { TimelinePanel } from './components/TimelinePanel';
 import { TopBar } from './components/TopBar';
 import { VillagerPanel } from './components/VillagerPanel';
 import type {
+  Animal,
   DailySummary,
   EnvironmentState,
   InferenceMetrics,
@@ -32,6 +34,7 @@ import type {
   Relationship,
   ResourceNode,
   ResourceType,
+  SocietyState,
   Villager,
   VillagerDetail,
   WorldClock,
@@ -67,6 +70,7 @@ export function App() {
   const [world, setWorld] = useState<WorldState | null>(null);
   const [wsStatus, setWsStatus] = useState<WSConnectionState>('connecting');
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [controlError, setControlError] = useState<string | null>(null);
   const [selectedVillagerId, setSelectedVillagerId] = useState<string | null>(null);
   const [followSelected, setFollowSelected] = useState(false);
   const [focusRequestNonce, setFocusRequestNonce] = useState(0);
@@ -74,6 +78,7 @@ export function App() {
   const [allRelationships, setAllRelationships] = useState<Relationship[]>([]);
   const [villagerDetail, setVillagerDetail] = useState<VillagerDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState(false);
   const [activeTab, setActiveTab] = useState<SidebarTab>('villager');
   const [mobileExpanded, setMobileExpanded] = useState(false);
   const [wideMap, setWideMap] = useState(false);
@@ -111,9 +116,10 @@ export function App() {
       const detail = await worldApi.getVillagerDetail(id);
       if (selectedIdRef.current === id) {
         setVillagerDetail(detail);
+        setDetailError(false);
       }
     } catch {
-      // Silencioso en actualización de detalle
+      if (selectedIdRef.current === id) setDetailError(true);
     } finally {
       setDetailLoading(false);
     }
@@ -132,6 +138,7 @@ export function App() {
     }
 
     if (msg.type === 'tick_update') {
+      setLoadError(null);
       setWorld((prev) => {
         // Si el backend envía el WorldState completo (no un tick_update parcial con world_map)
         if (
@@ -170,6 +177,9 @@ export function App() {
           (payload.environment as EnvironmentState | undefined) ?? prev.environment;
         const nextPolitics =
           (payload.politics as PoliticsState | undefined) ?? prev.politics;
+        const nextSociety =
+          (payload.society as SocietyState | undefined) ?? prev.society;
+        const nextAnimals = (payload.animals as Animal[] | undefined) ?? prev.animals;
         const nextMarketPrices =
           (payload.market_prices as Record<string, number> | undefined) ?? prev.market_prices;
         const nextFullMap =
@@ -191,6 +201,8 @@ export function App() {
           global_resources: nextResources,
           environment: nextEnvironment,
           politics: nextPolitics,
+          society: nextSociety,
+          animals: nextAnimals,
           market_prices: nextMarketPrices,
           inference_metrics: nextMetrics,
           world_map: resolvedMap,
@@ -279,6 +291,13 @@ export function App() {
   }, [handleWSMessage, hydrateWorld]);
 
   useEffect(() => {
+    if (!controlError) return;
+    const timer = window.setTimeout(() => setControlError(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [controlError]);
+
+  useEffect(() => {
+    setDetailError(false);
     if (!selectedVillagerId) {
       setVillagerDetail(null);
       setFollowSelected(false);
@@ -321,8 +340,8 @@ export function App() {
   }, [showRelationships, world?.villagers.length, fetchAllRelationships]);
 
   useEffect(() => {
-    document.title = world?.name ? world.name + ' — Mundo de IA' : 'Aldea Aether — Mundo de IA';
-  }, [world?.name]);
+    document.title = 'Aldea Aether';
+  }, []);
 
   useEffect(() => {
     if (!wideMap) return;
@@ -357,6 +376,7 @@ export function App() {
       extra?: { speed?: number; inference_mode?: InferenceMode }
     ) => {
       setControlBusy(true);
+      setControlError(null);
       try {
         await worldApi.sendControl({
           action,
@@ -365,7 +385,7 @@ export function App() {
         });
         await hydrateWorld();
       } catch (err) {
-        setLoadError(
+        setControlError(
           err instanceof Error ? err.message : 'Error al enviar comando de control.'
         );
       } finally {
@@ -432,6 +452,8 @@ export function App() {
     }
   };
 
+  const bannerError = controlError ?? loadError;
+
   return (
     <div className="app-shell">
       <TopBar
@@ -474,18 +496,20 @@ export function App() {
               onTogglePause={handleTogglePause} onSetSpeed={handleSetSpeed} />
           )}
 
-          {world?.environment?.active_banner && !loadError && (
+          {world?.environment?.active_banner && !bannerError && (
             <div className="banner-world" role="status">
               <span>{world.environment.active_banner}</span>
             </div>
           )}
 
-          {loadError && (
+          {bannerError && (
             <div className="banner-warning" role="alert">
               <AlertTriangle size={15} />
-              <span>{loadError}</span>
+              <span>{bannerError}</span>
             </div>
           )}
+
+          <GuidePanel onSelectVillager={handleSelectVillager} />
         </WorldCanvas>
 
         <aside className={`side-panel ${mobileExpanded ? 'expanded' : 'collapsed'}`}>
@@ -560,8 +584,15 @@ export function App() {
                 selectedVillagerId={selectedVillagerId}
                 followSelected={followSelected}
                 politics={world?.politics}
+                society={world?.society}
+                animals={world?.animals}
+                tick={world?.clock.tick ?? 0}
                 detail={villagerDetail}
                 detailLoading={detailLoading}
+                detailError={detailError}
+                onRetryDetail={() => {
+                  if (selectedVillagerId) void fetchVillagerDetail(selectedVillagerId);
+                }}
                 onSelectVillager={handleSelectVillager}
                 onFocusVillager={handleFocusVillager}
                 onToggleFollow={() => setFollowSelected((prev) => !prev)}
@@ -571,6 +602,7 @@ export function App() {
             {activeTab === 'politics' && (
               <PoliticsPanel
                 politics={world?.politics}
+                society={world?.society}
                 marketPrices={world?.market_prices}
                 villagers={world?.villagers ?? []}
                 currentDay={world?.clock.day ?? 1}

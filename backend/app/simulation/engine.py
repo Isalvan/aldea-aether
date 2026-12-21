@@ -1,9 +1,12 @@
-"""Motor autoritativo de simulación de Mundo de IA."""
+"""Motor autoritativo de simulación de Aldea Aether."""
 
 from __future__ import annotations
 
 from collections import Counter
 import random
+from difflib import SequenceMatcher
+from collections.abc import Callable
+from typing import Any
 import uuid
 
 from app.config import Settings, get_settings
@@ -24,6 +27,7 @@ from app.schemas import (
     LLMDecision,
     Memory,
     Position,
+    Proposal,
     Relationship,
     ResourceType,
     SeasonType,
@@ -35,19 +39,38 @@ from app.schemas import (
     WorldState,
 )
 from app.simulation.clock import advance_clock
-from app.simulation.pathfinding import find_path
+from app.simulation.pathfinding import building_tiles, find_path
 from app.simulation.rules_decider import RuleBasedDecider
 from app.simulation.villagers import create_initial_villagers
 from app.simulation.world_map import (
+    OFFSET_X,
+    OFFSET_Y,
+    TOWN_HEIGHT,
+    TOWN_WIDTH,
+    expand_map,
     create_world_map,
     find_buildable_plot,
     find_nearest_walkable,
     get_resource_node,
     get_zone_by_id,
     is_walkable,
+    place_scenery,
 )
-from app.simulation import construction, economy, politics, relationships
+from app.simulation import (
+    autonomy,
+    combat,
+    construction,
+    economy,
+    planning,
+    politics,
+    forestry,
+    primitives,
+    relationships,
+    society,
+    wildlife,
+)
 from app.simulation.limits import _clamp
+from app.simulation.memory_search import search_memories
 
 ALL_RESOURCES: tuple[ResourceType, ...] = (
     "food",
@@ -102,6 +125,19 @@ ACTION_DURATIONS: dict[str, int] = {
 }
 
 
+SEASON_NAMES = {
+    "spring": "la primavera", "summer": "el verano",
+    "autumn": "el otoño", "winter": "el invierno",
+}
+WEATHER_NAMES = {
+    "sunny": "sol", "cloudy": "nubes", "rain": "lluvia",
+    "storm": "tormenta", "heatwave": "ola de calor",
+}
+SCARCITY_NAMES = {
+    "normal": "reservas normales", "low": "reservas bajas", "scarce": "escasez",
+}
+
+
 class SimulationEngine:
     """Gestiona reloj, mapa, necesidades, acciones, memoria, relaciones y persistencia."""
 
@@ -114,10 +150,17 @@ class SimulationEngine:
         self.settings = settings or get_settings()
         self.repository = repository
         self._seed = seed if seed is not None else self.settings.world_seed
+        # Lo fija quien tiene la inferencia; sin modelo, las reglas lo deciden todo
+        self.llm_active: Callable[[], bool] = lambda: False
         self._rng = random.Random(self._seed)
         self._rules_decider = RuleBasedDecider(seed=self._seed)
         self._regen_accumulator: dict[str, float] = {}
         self._blocked_ticks: dict[str, int] = {}
+        # Azar propio: la vida social no altera las secuencias del clima o las rutinas
+        self._autonomy_rng = random.Random(self._seed ^ 0xA17E)
+        self._seed_danger_rngs(self._seed)
+        self._fresh_events: list[WorldEvent] = []
+        self._pending_reflections: list[str] = []
         self._banner_expires_tick: int | None = None
 
         self.relationships: dict[tuple[str, str], Relationship] = {}
@@ -135,12 +178,19 @@ class SimulationEngine:
                 self.state, self.relationships, self.memories, self.events = loaded
                 self._seed = self.state.seed
                 self._rng = random.Random(self._seed + self.state.clock.tick)
+                self._autonomy_rng = random.Random(
+                    (self._seed + self.state.clock.tick) ^ 0xA17E
+                )
+                self._seed_danger_rngs(self._seed + self.state.clock.tick)
+                autonomy.seed_skills(self)
                 self._rules_decider = RuleBasedDecider(
                     seed=self._seed + self.state.clock.tick
                 )
                 self.daily_summaries = {
                     ds.day: ds for ds in self.state.daily_summaries
                 }
+                self._place_scenery()
+                self._expand_old_map()
                 self._resolve_overlapping_villagers()
                 self._recompute_global_resources()
                 self._backfill_missing_daily_summaries()
@@ -148,9 +198,18 @@ class SimulationEngine:
 
         self._init_fresh_world(self._seed)
 
+    def _seed_danger_rngs(self, seed: int) -> None:
+        """Peleas y fauna tienen su propio azar."""
+        self._combat_rng = random.Random(seed ^ 0xC0B7)
+        self._wild_rng = random.Random(seed ^ 0xFA07)
+
     def _init_fresh_world(self, seed: int) -> None:
         self._seed = seed
         self._rng = random.Random(seed)
+        self._autonomy_rng = random.Random(seed ^ 0xA17E)
+        self._seed_danger_rngs(seed)
+        self._fresh_events = []
+        self._pending_reflections = []
         self._rules_decider = RuleBasedDecider(seed=seed)
         self._regen_accumulator = {}
         self._blocked_ticks = {}
@@ -197,6 +256,7 @@ class SimulationEngine:
             recent_events=list(self.events),
             inference_metrics=metrics,
         )
+        autonomy.seed_skills(self)
         self._recompute_global_resources()
         self._update_scarcity_level()
         self.save()
@@ -260,6 +320,13 @@ class SimulationEngine:
         self.state, self.relationships, self.memories, self.events = loaded
         self._seed = self.state.seed
         self._rng = random.Random(self._seed + self.state.clock.tick)
+        self._autonomy_rng = random.Random(
+            (self._seed + self.state.clock.tick) ^ 0xA17E
+        )
+        self._seed_danger_rngs(self._seed + self.state.clock.tick)
+        self._fresh_events = []
+        self._pending_reflections = []
+        autonomy.seed_skills(self)
         self._rules_decider = RuleBasedDecider(
             seed=self._seed + self.state.clock.tick
         )
@@ -268,6 +335,8 @@ class SimulationEngine:
         self._banner_expires_tick = None
         self._pending_summary_days = []
         self.daily_summaries = {ds.day: ds for ds in self.state.daily_summaries}
+        self._place_scenery()
+        self._expand_old_map()
         self._resolve_overlapping_villagers()
         self._recompute_global_resources()
         self._backfill_missing_daily_summaries()
@@ -361,23 +430,20 @@ class SimulationEngine:
         limit: int = 20,
         include_private: bool = False,
         participants: set[str] | None = None,
+        query: str = "",
     ) -> list[Memory]:
-        """Recupera recuerdos acotados por actualidad, importancia y participantes."""
+        """Recupera recuerdos del dueño por parecido, actualidad, importancia y personas."""
         all_mems = self.memories.get(villager_id, [])
         filtered = [
             m for m in all_mems if include_private or not m.is_private
         ]
-        current_tick = self.state.clock.tick
-
-        def score(mem: Memory) -> float:
-            recency = 1.0 / (1.0 + max(0, current_tick - mem.tick) * 0.05)
-            part_bonus = 0.0
-            if participants and any(p in participants for p in mem.participants):
-                part_bonus = 3.0
-            return mem.importance * 0.6 + recency * 4.0 + part_bonus
-
-        ranked = sorted(filtered, key=score, reverse=True)
-        return ranked[:limit]
+        return search_memories(
+            filtered,
+            current_tick=self.state.clock.tick,
+            limit=limit,
+            query=query,
+            participants=participants,
+        )
 
     def get_villager_detail(self, villager_id: str) -> VillagerDetail | None:
         villager = self.get_villager(villager_id)
@@ -409,6 +475,7 @@ class SimulationEngine:
             if v.current_action is None
             and not v.pending_decision
             and tick >= v.next_decision_tick
+            and not combat.is_unavailable(self, v)
         ]
 
     def mark_pending_decision(self, villager_id: str, pending: bool = True) -> None:
@@ -436,6 +503,8 @@ class SimulationEngine:
                 "in_conversation": bool(other.active_conversation_with),
                 "conversation_type": other.conversation_type,
                 "conversation_size": len(other.conversation_participants),
+                "health": round(other.health),
+                "recovering": combat.is_recovering(other),
             }
             for other in self.state.villagers
             if other.id != villager.id
@@ -471,6 +540,9 @@ class SimulationEngine:
             limit=6,
             include_private=True,
             participants=nearby_ids,
+            query=autonomy.memory_query(
+                self, villager, [item["name"] for item in nearby_villagers]
+            ),
         )
         relevant_rels = [
             rel
@@ -533,8 +605,20 @@ class SimulationEngine:
                 "coins": villager.coins,
                 "inventory": villager.inventory,
                 "current_activity": villager.current_activity,
+                "health": round(villager.health),
+                "partner_id": villager.partner_id,
             },
             surroundings={
+                "animals": [
+                    {
+                        "id": a.id,
+                        "name": wildlife.name_of(a),
+                        "distance": villager.position.distance_to(a.position),
+                        "dangerous": wildlife.SPECIES[a.species].damage >= 8,
+                    }
+                    for a in self.state.animals
+                    if villager.position.distance_to(a.position) <= wildlife.HUNT_RANGE
+                ],
                 "nearby_villagers": nearby_villagers,
                 "resource_nodes": nearby_nodes,
                 "zones": zones,
@@ -542,6 +626,7 @@ class SimulationEngine:
             memories=relevant_memories,
             relationships=relevant_rels,
             available_actions=available_actions,
+            autonomy=autonomy.build_context(self, villager),
         )
 
     def _list_available_actions(
@@ -576,7 +661,7 @@ class SimulationEngine:
             if pol.candidates and villager.id not in pol.votes:
                 actions.append({"action": "vote", "targets": pol.candidates, "description": "Votar a un candidato a alcalde"})
         else:
-            open_props = [p.id for p in pol.proposals if p.status == "open"]
+            open_props = [p.id for p in autonomy.votable_proposals(self, villager)]
             if open_props:
                 actions.append({"action": "vote", "targets": open_props, "description": "Votar una propuesta del tablón"})
             actions.append({"action": "propose_law", "description": "Publicar una propuesta de ley en el tablón de la plaza"})
@@ -591,41 +676,180 @@ class SimulationEngine:
                     "description": "Promulgar decreto (impuestos, racionamiento, construcción, dictadura o restaurar democracia)",
                 }
             )
-        if nearby_villagers:
+        # A quien se recupera solo se le puede dar algo o curarle
+        free = [v for v in nearby_villagers if not v.get("recovering")]
+        actions.extend(self._danger_actions(villager, nearby_villagers, free))
+        if forestry.fell_block(self, villager.id) is None:
+            actions.append({"action": "fell_tree", "description": "Talar un árbol de la linde (da madera y abre sitio)"})
+        sites = [site.id for site in forestry.demolishable(self)]
+        if sites:
+            actions.append({"action": "demolish", "targets": sites, "description": "Derribar un edificio hecho por los vecinos"})
+        if nearby_villagers and not free:
+            actions.append(
+                {
+                    "action": "give",
+                    "targets": [v["id"] for v in nearby_villagers],
+                    "description": "Dar bienes o monedas",
+                }
+            )
+        if free:
             actions.append(
                 {
                     "action": "talk",
-                    "targets": [v["id"] for v in nearby_villagers],
+                    "targets": [v["id"] for v in free],
                     "description": "Conversar con un vecino cercano",
                 }
             )
             actions.append(
                 {
                     "action": "trade",
-                    "targets": [v["id"] for v in nearby_villagers],
+                    "targets": [v["id"] for v in free],
                     "description": "Intercambiar recursos o monedas con un vecino cercano",
                 }
+            )
+            targets = [v["id"] for v in free]
+            for name, description in (
+                ("give", "Dar bienes o monedas (también para prestar o devolver)"),
+                ("ask", "Pedir bienes, que te enseñen o que se una a tu grupo"),
+                ("promise", "Prometer una entrega con plazo"),
+                ("take", "Quitarle algo; si te ven habrá consecuencias"),
+                ("teach", "Enseñar lo que sabes"),
+                ("follow", "Seguir a alguien un rato"),
+            ):
+                ids = [v["id"] for v in nearby_villagers] if name == "give" else targets
+                actions.append(
+                    {"action": name, "targets": ids, "description": description}
+                )
+        actions.append({"action": "refuse", "description": "Negarte a una petición, a trabajar, a pagar impuestos o a comerciar con alguien"})
+        actions.append({"action": "found_group", "description": "Fundar gremio, familia, facción o negocio (2 monedas)"})
+        open_groups = [g for g in self.state.society.groups if g.active]
+        for name, ids in (
+            ("join_group", [g.id for g in open_groups if villager.id not in g.members]),
+            ("leave_group", [g.id for g in open_groups if villager.id in g.members]),
+        ):
+            if ids:
+                actions.append({"action": name, "targets": ids, "description": "Entrar o salir de un grupo"})
+        actions.append({"action": "invent", "description": "Hacer algo que no está en la lista, descrito con tus palabras"})
+        return actions
+
+    def _danger_actions(
+        self, villager: Villager, nearby: list[dict], free: list[dict]
+    ) -> list[dict]:
+        """Pelear, cazar, curar y la pareja: solo cuando se pueden hacer."""
+        actions: list[dict] = []
+
+        def add(name: str, targets: list[str], description: str) -> None:
+            if targets:
+                actions.append({"action": name, "targets": targets, "description": description})
+
+        fit = villager.health >= combat.YIELD_HEALTH
+        if fit:
+            add("attack", [v["id"] for v in free], "Pelearte con un vecino")
+            prey = sorted(
+                (
+                    a for a in self.state.animals
+                    if villager.position.distance_to(a.position) <= wildlife.HUNT_RANGE
+                ),
+                key=lambda a: villager.position.distance_to(a.position),
+            )
+            add("hunt", [a.id for a in prey], "Cazar un animal cercano")
+        if villager.inventory.get("remedy", 0) >= 1:
+            hurt_ids = [v["id"] for v in nearby if v.get("health", 100) < 95]
+            if villager.health < 95:
+                hurt_ids.insert(0, villager.id)
+            add("heal", hurt_ids, "Curar con un remedio")
+        if villager.partner_id is None:
+            single = []
+            for item in free:
+                other = self.get_villager(item["id"])
+                if other is not None and other.partner_id is None:
+                    single.append(other.id)
+            add("court", single, "Pedirle que sea tu pareja")
+        else:
+            add(
+                "break_up", [v["id"] for v in free if v["id"] == villager.partner_id],
+                "Romper con tu pareja",
             )
         return actions
 
     def decide_with_rules(self, villager_id: str) -> WorldEvent | None:
         """Ejecuta el modo demostración basado en reglas para un habitante."""
         villager = self.get_villager(villager_id)
-        if villager is None:
+        if villager is None or combat.is_unavailable(self, villager):
             return None
-        decision = self._rules_decider.decide(
+        if self._flee_or_fight(villager):
+            return None
+        planned = planning.advance_plan(self, villager)
+        if planned is not None:
+            return planned
+        if villager.current_action is not None:
+            return None
+        decision = autonomy.decide(self, villager) or self._rules_decider.decide(
             villager=villager,
-            all_villagers=self.state.villagers,
+            all_villagers=[
+                v for v in self.state.villagers if not combat.is_recovering(v)
+            ],
             world_map=self.state.world_map,
             clock=self.state.clock,
             environment=self.state.environment,
             politics=self.state.politics,
+            civic=not self.llm_active(),
         )
         return self.apply_decision(
             villager_id=villager_id,
             decision=decision,
             source="rules_demo",
             requested_tick=self.state.clock.tick,
+        )
+
+    def attend_body(self, villager: Villager) -> bool:
+        """Resuelve por reglas el hambre y el sueño, que no necesitan pensarse."""
+        if combat.is_unavailable(self, villager):
+            return False
+        # El peligro va antes que el hambre y el sueño
+        if self._flee_or_fight(villager):
+            return True
+        needs = villager.needs
+        tired = needs.energy < 25 or (
+            self.state.clock.day_phase == "night" and needs.energy < 75
+        )
+        # Con hambre moderada decide él (comer, pedir, robar…); esto es solo la urgencia
+        if needs.hunger >= 25 and not tired:
+            return self._restock_pantry(villager)
+        if villager.active_conversation_with:
+            self._clear_villager_conversation(villager)
+        return self.decide_with_rules(villager.id) is not None
+
+    def _restock_pantry(self, villager: Villager) -> bool:
+        """Ir a por comida antes de que falte tampoco necesita pensarse."""
+        if villager.current_action is not None or villager.active_conversation_with:
+            return False
+        decision = autonomy.restock(self, villager)
+        if decision is None:
+            return False
+        self.apply_decision(
+            villager_id=villager.id, decision=decision, source="rules_demo",
+            requested_tick=self.state.clock.tick,
+        )
+        return True
+
+    def _flee_or_fight(self, villager: Villager) -> bool:
+        if villager.current_action is not None:
+            return False
+        animal = wildlife.threat_to(self, villager)
+        if animal is None:
+            return False
+        wildlife.react(self, villager, animal)
+        return True
+
+    def _already_said(self, villager: Villager, speech: str | None) -> bool:
+        """Si en el último día ya dijo casi lo mismo."""
+        text = (speech or "").strip().lower()
+        since = self.state.clock.tick - 24 * 60 // self.settings.minutes_per_tick
+        return bool(text) and any(
+            SequenceMatcher(None, text, ev.speech.lower()).ratio() > 0.8
+            for ev in self.state.recent_events
+            if ev.actor_id == villager.id and ev.speech and ev.tick >= since
         )
 
     def apply_decision(
@@ -646,11 +870,24 @@ class SimulationEngine:
         if self.state.clock.paused:
             return None
 
+        # Quien se recupera o está en plena pelea no atiende respuestas tardías
+        if combat.is_unavailable(self, villager):
+            return None
+
         # Descartar respuestas atrasadas o si el habitante ya está ocupado
         if requested_tick is not None and (self.state.clock.tick - requested_tick) > 20:
             return None
         if villager.current_action is not None:
             return None
+
+        if (
+            source == "ollama"
+            and decision.action == "talk"
+            and self._already_said(villager, decision.speech)
+        ):
+            # El modelo pequeño tiende a repetirse: deja la charla y sigue con su vida
+            self._clear_villager_conversation(villager)
+            return self.decide_with_rules(villager_id)
 
         active = self._validate_and_build_action(villager, decision, source)
         villager.current_action = active
@@ -694,6 +931,9 @@ class SimulationEngine:
                 intention=reason,
                 source="engine_fallback",
             )
+
+        if action in primitives.PRIMITIVES:
+            return primitives.build_action(self, villager, decision, source, fallback)
 
         if action == "eat":
             has_edible = (
@@ -755,19 +995,24 @@ class SimulationEngine:
             avoid = self._occupied_tiles(villager.id) | self._reserved_tiles(villager.id)
             dest = self._find_free_tile_near(node.position, villager, avoid)
             path = find_path(self.state.world_map, villager.position, dest)
+            duration = ACTION_DURATIONS["gather"] - int(
+                villager.skills.get("gathering", 0) >= 2
+            )
             return ActiveAction(
                 action="gather",
                 target_id=node.id,
                 target_position=dest,
                 path=path,
                 started_tick=tick,
-                duration_ticks=ACTION_DURATIONS["gather"],
-                remaining_ticks=ACTION_DURATIONS["gather"],
+                duration_ticks=duration,
+                remaining_ticks=duration,
                 intention=decision.intention or f"Recolectar en {node.name}.",
                 source=source,
             )
 
         if action == "work":
+            if society.is_refusing(villager, "work"):
+                return fallback("Dije que no trabajaría y lo mantengo.")
             zone = (
                 get_zone_by_id(self.state.world_map, decision.target_id)
                 if decision.target_id
@@ -784,14 +1029,18 @@ class SimulationEngine:
             avoid = self._occupied_tiles(villager.id) | self._reserved_tiles(villager.id)
             dest = self._find_spacious_tile_in_zone(zone, villager, avoid)
             path = find_path(self.state.world_map, villager.position, dest)
+            duration = ACTION_DURATIONS["work"] - autonomy.work_speedup(
+                villager, decision.resource
+            )
             return ActiveAction(
                 action="work",
                 target_id=zone.id,
                 target_position=dest,
                 path=path,
                 started_tick=tick,
-                duration_ticks=ACTION_DURATIONS["work"],
-                remaining_ticks=ACTION_DURATIONS["work"],
+                duration_ticks=duration,
+                remaining_ticks=duration,
+                resource=decision.resource,
                 intention=decision.intention or f"Trabajar en {zone.name}.",
                 source=source,
             )
@@ -802,6 +1051,12 @@ class SimulationEngine:
             )
             if target is None or target.id == villager.id:
                 return fallback("No encontré con quién conversar.")
+            # Si la frase nombra a otro vecino, es con ese con quien quiere hablar
+            named = relationships.addressee(self, villager, decision.speech)
+            if named is not None and not combat.is_recovering(named):
+                target = named
+            if combat.is_recovering(target):
+                return fallback(f"{target.name} está recuperándose en casa.")
 
             # Control de privacidad 1:1 y límite de charlas grupales (máx. 4 participantes, 1 grupo a la vez)
             if (
@@ -824,6 +1079,7 @@ class SimulationEngine:
                         for v in self.state.villagers
                         if v.id != villager.id
                         and not v.active_conversation_with
+                        and not combat.is_recovering(v)
                         and villager.position.distance_to(v.position) <= 8
                     ]
                     if free_alt:
@@ -844,7 +1100,7 @@ class SimulationEngine:
                 )
                 path = find_path(self.state.world_map, villager.position, dest)
             speech = (
-                decision.speech.strip()
+                relationships.address_to(self, target, decision.speech.strip())
                 if decision.speech and decision.speech.strip()
                 else f"Hola {target.name.split()[0]}, ¿cómo te va el día?"
             )
@@ -890,6 +1146,13 @@ class SimulationEngine:
                 and villager.inventory.get(give_res, 0) >= give_amt
                 and target.inventory.get(recv_res, 0) >= recv_amt
             )
+            if target is not None and (
+                society.is_refusing(target, "trade", villager.id)
+                or society.is_refusing(villager, "trade", target.id)
+            ):
+                return fallback(f"{target.name} y yo no hacemos tratos.")
+            if target is not None and combat.is_recovering(target):
+                return fallback(f"{target.name} está recuperándose en casa.")
             if not (is_coin_trade or is_barter_trade):
                 return fallback("El intercambio propuesto no cumple los requisitos actuales.")
             if 1 <= villager.position.distance_to(target.position) <= 2:
@@ -956,6 +1219,7 @@ class SimulationEngine:
                 for ty in range(by, by + project.height):
                     for tx in range(bx, bx + project.width):
                         self.state.world_map.tiles[ty][tx] = "construction"
+                self.state.world_map.revision += 1
             site = Position(x=project.x, y=project.y)
             avoid = self._occupied_tiles(villager.id) | self._reserved_tiles(villager.id)
             dest = self._find_free_tile_near(site, villager, avoid)
@@ -1012,6 +1276,9 @@ class SimulationEngine:
             open_props = [p for p in pol.proposals if p.status == "open"]
             if not open_props:
                 return fallback("No hay elecciones ni propuestas abiertas para votar.")
+            open_props = autonomy.votable_proposals(self, villager)
+            if not open_props:
+                return fallback("Ya he votado todo lo que hay en el tablón.")
             prop = next(
                 (p for p in open_props if p.id == decision.target_id), open_props[-1]
             )
@@ -1023,11 +1290,38 @@ class SimulationEngine:
                 remaining_ticks=ACTION_DURATIONS["vote"],
                 speech=decision.speech,
                 intention=decision.intention or f"Votar la propuesta «{prop.title}».",
+                support=decision.support,
                 source=source,
             )
 
+        # Una norma de obras puede pedir que se derribe un edificio concreto
+        demolish_id = None
+        if action in ("propose_law", "decree") and decision.norm is None:
+            site = forestry.find_site(self, decision.target_id)
+            if site is not None and decision.law_kind in (None, "construction"):
+                demolish_id = site.id
+                decision = decision.model_copy(
+                    update={
+                        "law_kind": "construction",
+                        "law_title": decision.law_title or f"Derribar {site.name}"[:80],
+                    }
+                )
+
         if action == "propose_law":
+            if decision.norm is not None:
+                scope = decision.norm.scope_group_id
+                if villager.id not in society.norm_voters(self, decision.norm) or (
+                    scope is not None and society.get_group(self, scope) is None
+                ):
+                    return fallback("No puedo proponer normas para un grupo que no es el mío.")
             title = (decision.law_title or decision.intention or "Propuesta vecinal").strip()[:80]
+            if decision.norm is not None:
+                title = planning.coherent_title(title, decision.norm)
+            problem, waiting = society.proposal_problem(self, villager.id, title, decision.norm)
+            if problem is not None:
+                if waiting is not None and self.llm_active():
+                    self._note_wanted(villager, waiting)
+                return fallback(problem)
             kind: LawKind = decision.law_kind or "custom"
             return ActiveAction(
                 action="propose_law",
@@ -1037,7 +1331,9 @@ class SimulationEngine:
                 speech=decision.speech,
                 intention=decision.intention or f"Proponer ley: {title}",
                 law_title=title,
-                law_kind=kind,
+                law_kind="norm" if decision.norm else kind,
+                norm=decision.norm,
+                target_id=demolish_id,
                 source=source,
             )
 
@@ -1052,6 +1348,8 @@ class SimulationEngine:
             if not can_decree:
                 return fallback("Solo el alcalde o alguien con fuerza armada puede promulgar decretos.")
             title = (decision.law_title or decision.intention or "Decreto municipal").strip()[:80]
+            if decision.norm is not None:
+                title = planning.coherent_title(title, decision.norm)
             kind = decision.law_kind or "custom"
             return ActiveAction(
                 action="decree",
@@ -1061,7 +1359,9 @@ class SimulationEngine:
                 speech=decision.speech,
                 intention=decision.intention or f"Promulgar decreto: {title}",
                 law_title=title,
-                law_kind=kind,
+                law_kind="norm" if decision.norm else kind,
+                norm=decision.norm,
+                target_id=demolish_id,
                 source=source,
             )
 
@@ -1085,6 +1385,7 @@ class SimulationEngine:
                     z
                     for z in self.state.world_map.zones
                     if z.zone_type in ("plaza", "work_zone", "food_source", "resource_source")
+                    and not z.id.startswith("wild-")
                 ]
                 if candidate_zones:
                     candidate_zones.sort(
@@ -1136,7 +1437,6 @@ class SimulationEngine:
         if self.state.clock.paused:
             return []
 
-        tick_events: list[WorldEvent] = []
         prev_day = self.state.clock.day
         self.state.clock = advance_clock(
             self.state.clock, self.settings.minutes_per_tick
@@ -1151,20 +1451,16 @@ class SimulationEngine:
             self.state.daily_summaries = self.get_daily_summaries()
             if prev_day not in self._pending_summary_days:
                 self._pending_summary_days.append(prev_day)
-            day_ev = self._record_event(
+            self._record_event(
                 event_type="world",
                 actor_id=None,
                 target_id=None,
                 description=f"Cierra el Día {prev_day}: {summary.headline}",
                 metadata={"closed_day": prev_day, "new_day": self.state.clock.day},
             )
-            tick_events.append(day_ev)
-            weather_ev = self._advance_environment_for_new_day()
-            if weather_ev is not None:
-                tick_events.append(weather_ev)
-            pol_ev = politics.advance_politics_for_new_day(self)
-            if pol_ev is not None:
-                tick_events.append(pol_ev)
+            self._advance_environment_for_new_day()
+            politics.advance_politics_for_new_day(self)
+            society.advance_society_for_new_day(self)
             self.save()
         else:
             # Limpiar banner temporal vencido y actualizar temperatura por fase del día
@@ -1182,18 +1478,27 @@ class SimulationEngine:
         # 2. Evolución de necesidades, ánimo/rasgos y progreso de acciones activas
         for villager in self.state.villagers:
             self._evolve_needs(villager)
+            combat.advance_health(self, villager)
             self._update_mood_and_traits(villager)
-            if villager.current_action is not None:
+            act = villager.current_action
+            if act is not None:
                 ev = self._advance_action(villager)
-                if ev is not None:
-                    tick_events.append(ev)
+                if act.plan_id is not None and villager.current_action is None:
+                    planning.on_action_finished(self, villager, act, ev)
+
+        wildlife.advance(self)
+        relationships.check_couples(self)
+
+        # 2b. Reflexión: al empezar el día o tras algo que le haya marcado
+        for villager in planning.due_for_reflection(self):
+            planning.reflect(self, villager)
+            if villager.id not in self._pending_reflections:
+                self._pending_reflections.append(villager.id)
 
         # 3. Decisiones por reglas para habitantes ociosos si está habilitado
         if auto_decide_with_rules:
             for villager in self.get_villagers_needing_decision():
-                ev = self.decide_with_rules(villager.id)
-                if ev is not None:
-                    tick_events.append(ev)
+                self.decide_with_rules(villager.id)
 
         self._recompute_global_resources()
         self._update_scarcity_level()
@@ -1202,7 +1507,17 @@ class SimulationEngine:
         if tick % self.settings.autosave_interval_ticks == 0:
             self.save()
 
-        return tick_events
+        return self.take_fresh_events()
+
+    def take_fresh_events(self) -> list[WorldEvent]:
+        """Entrega los sucesos registrados desde la última vez, en orden."""
+        events, self._fresh_events = self._fresh_events, []
+        return events
+
+    def pop_pending_reflections(self) -> list[str]:
+        """Habitantes que acaban de reflexionar y a los que el modelo puede dar más hondura."""
+        ids, self._pending_reflections = self._pending_reflections, []
+        return ids
 
     def _regenerate_resources(self) -> None:
         env = self.state.environment
@@ -1252,6 +1567,10 @@ class SimulationEngine:
         elif action == "talk":
             social_delta = +2.0
 
+        # Malherido, el esfuerzo cuesta más
+        if action in ("work", "gather") and villager.health < combat.WEAK_HEALTH:
+            energy_delta -= 0.3
+
         # Efecto climático cuando el habitante está al aire libre
         if not self._is_sheltered(villager):
             weather = self.state.environment.weather
@@ -1272,7 +1591,31 @@ class SimulationEngine:
         if act is None:
             return None
 
+        moving = {
+            "follow": primitives.advance_follow,
+            "attack": combat.advance_attack,
+            "hunt": combat.advance_hunt,
+            "demolish": forestry.advance_demolish,
+        }.get(act.action)
+        if moving is not None:
+            if not moving(self, villager, act):
+                return None
+            ev = self._complete_action(villager, act)
+            villager.current_action = None
+            villager.next_decision_tick = (
+                self.state.clock.tick + self.settings.decision_cooldown_ticks
+            )
+            return ev
+
         # Si hay ruta pendiente, avanzar 1 casilla por tick evitando apilamientos
+        # Malherido se huye cojeando: un paso de cada tres
+        if (
+            act.intention == wildlife.FLEE_INTENT
+            and villager.health < combat.WEAK_HEALTH
+            and self.state.clock.tick % 3
+        ):
+            return None
+
         if act.path:
             next_pos = act.path[0]
             occupied = self._occupied_tiles(villager.id)
@@ -1397,6 +1740,11 @@ class SimulationEngine:
             villager.current_activity = "No pudo llegar a su casa para dormir"
             return None
 
+        if primitives.chase(self, villager, act):
+            return None
+        if act.action == "fell_tree" and forestry.reposition(self, villager, act):
+            return None
+
         # Ya está en el lugar: descontar ticks de ejecución
         act.remaining_ticks = max(0, act.remaining_ticks - 1)
         if act.remaining_ticks > 0:
@@ -1427,6 +1775,7 @@ class SimulationEngine:
                 return self._record_event("action", villager.id, None, desc)
             if villager.inventory.get("remedy", 0) >= 1 and villager.needs.energy < 60:
                 villager.inventory["remedy"] -= 1
+                villager.health = round(_clamp(villager.health + 15.0), 2)
                 villager.needs.energy = round(_clamp(villager.needs.energy + 30.0), 2)
                 villager.mood = round(_clamp(villager.mood + 15.0), 2)
                 villager.current_activity = "Tomó un remedio herbal"
@@ -1478,7 +1827,7 @@ class SimulationEngine:
                     act.target_id,
                     f"{villager.name} llegó al recurso pero ya estaba agotado.",
                 )
-            max_harvest = 3 if villager.inventory.get("tools", 0) >= 1 else 2
+            max_harvest = economy.harvest_size(villager, node.resource_type)
             amount = min(max_harvest, node.amount)
             node.amount -= amount
             villager.inventory[node.resource_type] = (
@@ -1505,7 +1854,7 @@ class SimulationEngine:
             ):
                 villager.inventory["stone"] -= 1
                 villager.inventory["wood"] -= 1
-                wants_weapons = (
+                wants_weapons = act.resource == "weapons" or act.resource != "tools" and (
                     "arma" in (act.intention or "").lower()
                     or self.state.politics.regime != "democracy"
                     or "autoritario" in villager.dynamic_traits
@@ -1529,7 +1878,8 @@ class SimulationEngine:
 
             # 2) Panadera en mercado o intención explícita de hornear -> bread (2 food -> 1 bread)
             if (
-                (act.target_id == "work-market" or "pan" in (act.intention or "").lower() or "horne" in (act.intention or "").lower())
+                act.resource in (None, "bread")
+                and (act.target_id == "work-market" or "pan" in (act.intention or "").lower() or "horne" in (act.intention or "").lower())
                 and villager.inventory.get("food", 0) >= 2
                 and (villager.role == "Panadera" or "pan" in (act.intention or "").lower() or "horne" in (act.intention or "").lower())
             ):
@@ -1549,7 +1899,8 @@ class SimulationEngine:
 
             # 3) Herbolaria en mercado/botica o intención explícita -> remedy (2 herbs -> 1 remedy)
             if (
-                (act.target_id == "work-market" or "remedio" in (act.intention or "").lower())
+                act.resource in (None, "remedy")
+                and (act.target_id == "work-market" or "remedio" in (act.intention or "").lower())
                 and villager.inventory.get("herbs", 0) >= 2
                 and (villager.role == "Herbolaria" or "remedio" in (act.intention or "").lower())
             ):
@@ -1592,6 +1943,9 @@ class SimulationEngine:
             self._add_memory(villager.id, [villager.id], 4, desc)
             return self._record_event("action", villager.id, act.target_id, desc)
 
+        if act.action in primitives.PRIMITIVES:
+            return primitives.complete(self, villager, act)
+
         if act.action == "talk":
             return relationships.complete_conversation(self, villager, act)
 
@@ -1618,6 +1972,18 @@ class SimulationEngine:
     # Utilidades internas
     # ------------------------------------------------------------------
 
+    def _note_wanted(self, villager: Villager, proposal: Proposal) -> None:
+        """Quiso proponer algo que ya espera votos: que lo recuerde y lo vote primero."""
+        origin = f"wanted:{proposal.id}"
+        if proposal in autonomy.votable_proposals(self, villager) and not any(
+            m.origin_id == origin for m in self.memories.get(villager.id, [])
+        ):
+            self._add_memory(
+                villager.id, [villager.id, proposal.author_id], 5,
+                f"Quise proponer algo que ya está en el tablón: «{proposal.title}». Aún puedo votarlo.",
+                is_private=True, origin_id=origin,
+            )
+
     def _add_memory(
         self,
         owner_id: str,
@@ -1625,6 +1991,7 @@ class SimulationEngine:
         importance: int,
         description: str,
         is_private: bool = False,
+        **about: Any,
     ) -> Memory:
         mem = Memory(
             id=f"mem-{self.state.clock.tick}-{owner_id}-{uuid.uuid4().hex[:6]}",
@@ -1636,13 +2003,15 @@ class SimulationEngine:
             importance=importance,
             description=description,
             is_private=is_private,
+            **about,
         )
         owner_list = self.memories.setdefault(owner_id, [])
         owner_list.append(mem)
-        # Mantener un tamaño acotado en RAM resumiendo recuerdos antiguos menos importantes
-        if len(owner_list) > 80:
-            owner_list.sort(key=lambda m: (m.importance, m.tick), reverse=True)
-            self.memories[owner_id] = sorted(owner_list[:60], key=lambda m: m.tick)
+        # Acotar la RAM: siempre lo reciente y, de lo antiguo, lo más importante
+        if len(owner_list) > 300:
+            old, recent = owner_list[:-60], owner_list[-60:]
+            old.sort(key=lambda m: (m.importance, m.tick), reverse=True)
+            self.memories[owner_id] = sorted(old[:180], key=lambda m: m.tick) + recent
         return mem
 
     def _record_event(
@@ -1667,6 +2036,7 @@ class SimulationEngine:
             metadata=metadata or {},
         )
         self.events.append(ev)
+        self._fresh_events.append(ev)
         if len(self.events) > self.settings.max_recent_events * 3:
             self.events = self.events[-self.settings.max_recent_events * 2 :]
         self.state.recent_events = self.events[-self.settings.max_recent_events :]
@@ -1815,6 +2185,8 @@ class SimulationEngine:
     ) -> Position:
         start_radius = 1 if prefer_adjacent else 0
         occupied_only = self._occupied_tiles(villager.id)
+        buildings = building_tiles(self.state.world_map) if prefer_adjacent else {}
+        target_building = buildings.get((target.x, target.y))
 
         for block_set in (avoid, occupied_only):
             for radius in range(start_radius, max_radius + 1):
@@ -1834,13 +2206,60 @@ class SimulationEngine:
                             continue
                         ring.append(Position(x=nx, y=ny))
                 if ring:
+                    # Al acercarse a alguien, no quedarse al otro lado de su pared
                     ring.sort(
-                        key=lambda p: self._personal_space_score(p, villager),
+                        key=lambda p: (
+                            buildings.get((p.x, p.y)) is target_building,
+                            self._personal_space_score(p, villager),
+                        ),
                         reverse=True,
                     )
                     return ring[0]
 
         return find_nearest_walkable(self.state.world_map, target)
+
+    def _place_scenery(self) -> None:
+        """Actualiza el mapa cargado y rehace las rutas que cruzaban un obstáculo."""
+        world_map = self.state.world_map
+        place_scenery(
+            world_map, self.state.villagers, self.state.politics.active_construction
+        )
+        for villager in self.state.villagers:
+            act = villager.current_action
+            if act and any(not is_walkable(world_map, p.x, p.y) for p in act.path):
+                act.path = find_path(world_map, villager.position, act.path[-1])
+
+    def _expand_old_map(self) -> None:
+        """Amplía una sola vez las partidas de 48x36 y desplaza todo lo que tenía sitio."""
+        world_map = self.state.world_map
+        if (world_map.width, world_map.height) != (TOWN_WIDTH, TOWN_HEIGHT):
+            return
+        expand_map(world_map)
+
+        def move(pos: Position | None) -> None:
+            if pos is not None:
+                pos.x += OFFSET_X
+                pos.y += OFFSET_Y
+
+        for villager in self.state.villagers:
+            move(villager.position)
+            move(villager.home_position)
+            act = villager.current_action
+            if act is not None:
+                # Una misma posición puede estar compartida: se copia antes de moverla
+                act.path = [p.model_copy() for p in act.path]
+                for pos in act.path:
+                    move(pos)
+                if act.target_position is not None:
+                    act.target_position = act.target_position.model_copy()
+                    move(act.target_position)
+        for animal in self.state.animals:
+            move(animal.position)
+        project = self.state.politics.active_construction
+        if project is not None:
+            project.x += OFFSET_X
+            project.y += OFFSET_Y
+        self.save()
 
     def _resolve_overlapping_villagers(self) -> None:
         seen: set[tuple[int, int]] = set()
@@ -2100,7 +2519,9 @@ class SimulationEngine:
         ]
         mems = [
             f"[Día {m.day} {m.time_str}] {m.description}"
-            for m in self.get_memories(villager_id, limit=8, include_private=True)
+            for m in self.get_memories(
+                villager_id, limit=8, include_private=True, query=question
+            )
         ]
         recent_evs = [
             f"[Día {e.day} {e.time_str}] {e.description}"
@@ -2126,6 +2547,8 @@ class SimulationEngine:
                 "current_activity": villager.current_activity,
                 "last_intention": villager.last_intention,
                 "goals": villager.goals,
+                "social": autonomy.build_context(self, villager),
+                "last_reflection": villager.last_reflection,
             },
             "clock": {
                 "day": self.state.clock.day,
@@ -2217,14 +2640,14 @@ class SimulationEngine:
                 "world",
                 None,
                 None,
-                f"Comienza la estación {new_season} en Aldea Aether (clima: {new_weather}, {self.state.environment.temperature_c}°C).",
+                f"Comienza {SEASON_NAMES[new_season]} en Aldea Aether ({WEATHER_NAMES[new_weather]}, {self.state.environment.temperature_c} °C).",
                 metadata={"season": new_season, "weather": new_weather},
             )
         return self._record_event(
             "world",
             None,
             None,
-            f"Amanece el Día {day} con clima {new_weather} ({self.state.environment.temperature_c}°C, escasez: {self.state.environment.scarcity_level}).",
+            f"Amanece el Día {day} con {WEATHER_NAMES[new_weather]} ({self.state.environment.temperature_c} °C, {SCARCITY_NAMES[self.state.environment.scarcity_level]}).",
             metadata={"season": new_season, "weather": new_weather},
         )
 
@@ -2291,4 +2714,6 @@ class SimulationEngine:
             return "Publicando propuesta en el tablón"
         if act.action == "decree":
             return "Promulgando decreto"
+        if act.action in primitives.PRIMITIVES:
+            return primitives.describe(self, act)
         return "Observando la aldea"

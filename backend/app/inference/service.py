@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable
 from typing import Any
@@ -15,6 +16,7 @@ from app.inference.ollama_client import (
 )
 from app.inference.prompt import build_fallback_interview_answer
 from app.schemas import (
+    CivicQuestion,
     DailySummary,
     DecisionRequestContext,
     DecisionSource,
@@ -23,6 +25,8 @@ from app.schemas import (
     InferenceStatus,
     LLMDecision,
 )
+
+logger = logging.getLogger(__name__)
 
 ApplyDecisionCallback = Callable[[str, LLMDecision, DecisionSource, int], Any]
 FallbackDecisionCallback = Callable[[str], Any]
@@ -45,6 +49,7 @@ class InferenceService:
         self.settings = settings
         self.provider: InferenceProvider = provider or OllamaInferenceProvider(settings)
         self.max_stale_ticks = max_stale_ticks
+        self._decision_seconds = 2.0  # Media móvil de lo que tarda una decisión
         self.health_check_interval_seconds = health_check_interval_seconds
 
         self._mode: InferenceMode = settings.inference_mode
@@ -146,6 +151,18 @@ class InferenceService:
             if not task.done():
                 task.cancel()
         self._tasks.clear()
+
+    def has_room(self, seconds_per_tick: float) -> bool:
+        """Si una consulta más se respondería antes de caducar, a la velocidad actual."""
+        decision = self._decision_seconds
+        # Una reflexión escribe bastante más que una decisión
+        queued = sum(
+            decision * (3 if key.startswith("reflection-") else 1)
+            for key, task in self._tasks.items()
+            if not task.done()
+        )
+        window = self.max_stale_ticks * seconds_per_tick * 0.8
+        return queued == 0 or queued + decision <= window
 
     def has_pending(self, villager_id: str) -> bool:
         task = self._tasks.get(villager_id)
@@ -332,13 +349,17 @@ class InferenceService:
         self._total_requests += 1
         self._last_latency_ms = round(result.latency_ms, 2)
         self._total_latency_ms += result.latency_ms
+        if result.error:
+            logger.warning("Consulta al modelo fallida: %s", result.error)
+        if result.decision is not None:
+            self._decision_seconds += (result.latency_ms / 1000 - self._decision_seconds) * 0.2
         self._total_prompt_tokens += result.prompt_tokens
         self._total_completion_tokens += result.completion_tokens
 
         if result.ollama_available is not None:
             self._ollama_available = result.ollama_available
 
-        if result.decision is not None and result.error is None:
+        if (result.decision or result.payload) is not None and result.error is None:
             self._successful_requests += 1
             self._last_error = None
         else:
@@ -468,6 +489,110 @@ class InferenceService:
             current_task = asyncio.current_task()
             if self._tasks.get(task_key) is current_task:
                 self._tasks.pop(task_key, None)
+
+    def submit_reflection(
+        self,
+        context: dict[str, Any],
+        apply_reflection: Callable[[str, dict[str, Any], str | None], Any],
+        is_paused: IsPausedCallback,
+        on_applied: Callable[[Any], None] | None = None,
+    ) -> bool:
+        """Encola la reflexión de un habitante. La hecha por reglas ya está aplicada."""
+        reflect_fn = getattr(self.provider, "reflect", None)
+        task_key = f"reflection-{context['villager_id']}"
+        if (
+            self.active_mode != "ollama"
+            or reflect_fn is None
+            or is_paused()
+            or self.has_pending(task_key)
+        ):
+            return False
+        generation, pause_epoch = self._world_generation, self._pause_epoch
+
+        def stale() -> bool:
+            return (
+                generation != self._world_generation
+                or pause_epoch != self._pause_epoch
+                or is_paused()
+            )
+
+        async def run() -> None:
+            try:
+                async with self._semaphore:
+                    if stale() or self.active_mode != "ollama":
+                        return
+                    result = await reflect_fn(context)
+                    self._record_provider_result(result)
+                    if result.payload is None:
+                        return
+                    if stale():
+                        self._discarded_decisions += 1
+                        return
+                    event = apply_reflection(
+                        context["villager_id"], result.payload, context.get("goal_id")
+                    )
+                    if event is not None and on_applied is not None:
+                        on_applied(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("No se pudo aplicar la reflexión de un habitante")
+            finally:
+                if self._tasks.get(task_key) is asyncio.current_task():
+                    self._tasks.pop(task_key, None)
+
+        self._tasks[task_key] = asyncio.create_task(run(), name=task_key)
+        return True
+
+    @property
+    def can_ask_civic(self) -> bool:
+        return self.active_mode == "ollama" and hasattr(self.provider, "civic")
+
+    def submit_civic(
+        self,
+        question: CivicQuestion,
+        apply_answer: Callable[[CivicQuestion, str, str], Any],
+        on_failed: Callable[[CivicQuestion], None],
+        clear_pending: ClearPendingCallback,
+        is_paused: IsPausedCallback,
+        current_tick: CurrentTickCallback,
+        on_applied: OnDecisionAppliedCallback | None = None,
+    ) -> bool:
+        """Encola una pregunta cívica. Sin respuesta válida no decide nadie por él."""
+        key = question.villager_id
+        if not self.can_ask_civic or is_paused() or self.has_pending(key):
+            return False
+        generation, pause_epoch = self._world_generation, self._pause_epoch
+
+        def stale() -> bool:
+            return self._should_discard(generation, pause_epoch, question.tick, is_paused, current_tick)
+
+        async def run() -> None:
+            try:
+                async with self._semaphore:
+                    if not stale() and self.active_mode == "ollama":
+                        result = await self.provider.civic(question)
+                        self._record_provider_result(result)
+                        if stale():
+                            self._discarded_decisions += 1
+                        elif result.payload is None:
+                            on_failed(question)
+                        else:
+                            event = apply_answer(
+                                question, result.payload["opcion"], result.payload["motivo"]
+                            )
+                            if event is not None and on_applied is not None:
+                                on_applied(event)
+            except Exception:
+                logger.exception("No se pudo aplicar una decisión cívica")
+            finally:
+                if self._tasks.get(key) is asyncio.current_task():
+                    self._tasks.pop(key, None)
+                if not is_paused():
+                    clear_pending(key)
+
+        self._tasks[key] = asyncio.create_task(run(), name=f"civic-{key}-{question.tick}")
+        return True
 
     async def answer_interview(
         self, interview_context: dict[str, Any]

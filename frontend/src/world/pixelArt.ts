@@ -63,7 +63,7 @@ export function paletteForVillager(
   };
 }
 
-function createCanvas(scene: Phaser.Scene, key: string, w: number, h: number): CanvasRenderingContext2D | null {
+export function createCanvas(scene: Phaser.Scene, key: string, w: number, h: number): CanvasRenderingContext2D | null {
   if (scene.textures.exists(key)) return null;
   const tex = scene.textures.createCanvas(key, w, h);
   if (!tex) return null;
@@ -72,7 +72,7 @@ function createCanvas(scene: Phaser.Scene, key: string, w: number, h: number): C
   return ctx;
 }
 
-function finalizeCanvas(scene: Phaser.Scene, key: string): void {
+export function finalizeCanvas(scene: Phaser.Scene, key: string): void {
   const tex = scene.textures.get(key) as Phaser.Textures.CanvasTexture | undefined;
   if (tex && typeof tex.refresh === 'function') {
     tex.refresh();
@@ -80,7 +80,7 @@ function finalizeCanvas(scene: Phaser.Scene, key: string): void {
   }
 }
 
-function px(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, color: string): void {
+export function px(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, color: string): void {
   ctx.fillStyle = color;
   ctx.fillRect(Math.floor(x), Math.floor(y), Math.floor(w), Math.floor(h));
 }

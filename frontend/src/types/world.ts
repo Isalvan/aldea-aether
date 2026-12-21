@@ -9,6 +9,7 @@ export type TileType =
   | 'house'
   | 'work_zone'
   | 'plaza'
+  | 'fountain'
   | 'farm'
   | 'forest_resource'
   | 'construction'
@@ -27,7 +28,8 @@ export type LawKind =
   | 'regime_change'
   | 'welfare'
   | 'security'
-  | 'custom';
+  | 'custom'
+  | 'norm';
 
 export type ConversationType = 'one_on_one' | 'group';
 
@@ -55,7 +57,25 @@ export type ActionType =
   | 'run_for_mayor'
   | 'vote'
   | 'propose_law'
-  | 'decree';
+  | 'decree'
+  | 'give'
+  | 'ask'
+  | 'promise'
+  | 'take'
+  | 'teach'
+  | 'follow'
+  | 'refuse'
+  | 'found_group'
+  | 'join_group'
+  | 'leave_group'
+  | 'invent'
+  | 'attack'
+  | 'hunt'
+  | 'heal'
+  | 'court'
+  | 'break_up'
+  | 'fell_tree'
+  | 'demolish';
 
 export type ActionStatus =
   | 'idle'
@@ -64,7 +84,7 @@ export type ActionStatus =
   | 'cancelled'
   | 'failed';
 
-export type DecisionSource = 'ollama' | 'rules_demo' | 'engine_fallback';
+export type DecisionSource = 'ollama' | 'rules_demo' | 'engine_fallback' | 'plan';
 
 export type EventType =
   | 'action'
@@ -126,6 +146,9 @@ export interface MapZone {
   width: number;
   height: number;
   owner_id: string | null;
+  /** Golpes ya dados para derribarlo. */
+  demolition_work: number;
+  demolition_workers: string[];
 }
 
 export interface ResourceNode {
@@ -145,6 +168,29 @@ export interface WorldMap {
   tiles: TileType[][];
   zones: MapZone[];
   resource_nodes: ResourceNode[];
+  /** Sube con cada cambio de casillas o zonas. */
+  revision: number;
+  /** Árboles talados, como [x, y]. */
+  cleared: [number, number][];
+  initial_trees: number;
+  felled_day: number;
+  felled_today: number;
+}
+
+export type AnimalSpecies = 'rabbit' | 'pheasant' | 'fox' | 'goat' | 'deer' | 'boar' | 'wolf' | 'bear';
+
+export interface Animal {
+  id: string;
+  species: AnimalSpecies;
+  position: Position;
+  health: number;
+  max_health: number;
+  state: 'wandering' | 'fleeing' | 'hunting';
+  /** Vecino al que persigue. */
+  target_id: string | null;
+  leaves_tick: number;
+  /** Daño hecho por cada vecino. */
+  hunters: Record<string, number>;
 }
 
 export interface VillagerAppearance {
@@ -162,7 +208,145 @@ export interface VillagerNeeds {
   social: number;
 }
 
-export interface ActiveAction {
+export type StepKind = 'go' | 'gather' | 'craft' | 'build' | 'talk' | 'give' | 'ask' | 'promise'
+  | 'take' | 'teach' | 'follow' | 'refuse' | 'found_group' | 'join_group' | 'leave_group'
+  | 'propose_norm' | 'run_for_mayor' | 'attack' | 'hunt' | 'heal' | 'court' | 'break_up'
+  | 'fell_tree' | 'demolish';
+
+export type SkillType = 'gathering' | 'crafting' | 'baking' | 'healing' | 'smithing';
+
+export type GroupKind = 'guild' | 'family' | 'faction' | 'business';
+
+export type RefusalKind = 'work' | 'tax' | 'trade';
+
+export type NormTrigger = 'steal' | 'break_promise' | 'refuse_help' | 'refuse_work'
+  | 'carry_weapons' | 'help' | 'assault' | 'vandalism';
+
+export type NormEffect = 'fine' | 'compensate' | 'shame' | 'expel' | 'reward';
+
+export type MemoryKind = 'fact' | 'rumor' | 'opinion' | 'reflection';
+
+export interface NormRule {
+  trigger: NormTrigger;
+  effect: NormEffect;
+  amount: number;
+  scope_group_id: string | null;
+}
+
+/** Parámetros comunes a acciones en curso y pasos de un plan. */
+export interface PrimitiveParams {
+  resource: ResourceType | null;
+  amount: number;
+  coins: number;
+  due_days: number;
+  skill: SkillType | null;
+  group_name: string | null;
+  group_kind: GroupKind | null;
+  refuse_what: RefusalKind | null;
+  norm: NormRule | null;
+}
+
+export interface PlanStep extends PrimitiveParams {
+  id: string;
+  kind: StepKind;
+  description: string;
+  target_id: string | null;
+  building_type: BuildingType | null;
+  status: 'pending' | 'done' | 'failed';
+  progress: number;
+  attempts: number;
+  spent: number;
+  is_alternative: boolean;
+}
+
+export interface Goal {
+  id: string;
+  title: string;
+  reason: string;
+  origin: 'rules' | 'ollama' | 'invented';
+  status: 'active' | 'completed' | 'abandoned';
+  created_day: number;
+  closed_day: number | null;
+  steps: PlanStep[];
+  setbacks: string[];
+}
+
+export interface Opinion {
+  target_id: string;
+  text: string;
+  stance: number;
+  day: number;
+}
+
+export interface Refusal {
+  what: RefusalKind;
+  target_id: string | null;
+  until_day: number;
+  reason: string;
+}
+
+export interface SocialRequest {
+  id: string;
+  from_id: string;
+  to_id: string;
+  resource: ResourceType | null;
+  amount: number;
+  coins: number;
+  skill: SkillType | null;
+  group_id: string | null;
+  repay_days: number;
+  text: string;
+  created_day: number;
+  status: 'open' | 'accepted' | 'refused' | 'expired';
+}
+
+export interface SocialPromise {
+  id: string;
+  from_id: string;
+  to_id: string;
+  resource: ResourceType | null;
+  amount: number;
+  coins: number;
+  due_day: number;
+  text: string;
+  status: 'open' | 'kept' | 'broken';
+}
+
+export interface Group {
+  id: string;
+  name: string;
+  kind: GroupKind;
+  purpose: string;
+  resource: ResourceType | null;
+  founder_id: string;
+  members: string[];
+  treasury: number;
+  founded_day: number;
+  active: boolean;
+}
+
+export interface Incident {
+  id: string;
+  day: number;
+  time_str: string;
+  trigger: NormTrigger;
+  actor_id: string;
+  victim_id: string | null;
+  witnesses: string[];
+  norm_id: string | null;
+  outcome: string;
+}
+
+export interface SocietyState {
+  groups: Group[];
+  requests: SocialRequest[];
+  promises: SocialPromise[];
+  incidents: Incident[];
+  treasury: number;
+  rewarded_today: string[];
+}
+
+export interface ActiveAction extends PrimitiveParams {
   action: ActionType;
   status: ActionStatus;
   target_id: string | null;
@@ -181,6 +365,12 @@ export interface ActiveAction {
   building_type?: BuildingType | null;
   law_title?: string | null;
   law_kind?: LawKind | null;
+  support: boolean;
+  attempt: string | null;
+  invented_steps: PlanStep[];
+  plan_id: string | null;
+  step_id: string | null;
+  chases: number;
   source: DecisionSource;
 }
 
@@ -204,6 +394,11 @@ export interface Memory {
   importance: number;
   description: string;
   is_private: boolean;
+  kind: MemoryKind;
+  about_id: string | null;
+  valence: number;
+  source_id: string | null;
+  origin_id: string | null;
 }
 
 export interface Villager {
@@ -217,6 +412,12 @@ export interface Villager {
   home_id: string;
   home_position: Position;
   needs: VillagerNeeds;
+  /** 0 a 100; un servidor antiguo no lo envía (se asume 100). */
+  health?: number;
+  /** Tick en que termina la recuperación en casa; null si está bien. */
+  recovering_until_tick?: number | null;
+  partner_id?: string | null;
+  partner_since_day?: number | null;
   inventory: Partial<Record<ResourceType, number>>;
   coins?: number;
   mood?: number;
@@ -237,6 +438,16 @@ export interface Villager {
   conversation_participants?: string[];
   conversation_turns_left?: number;
   last_heard_speech?: string | null;
+  current_goal: Goal | null;
+  side_plan: Goal | null;
+  past_goals: Goal[];
+  opinions: Opinion[];
+  refusals: Refusal[];
+  skills: Partial<Record<SkillType, number>>;
+  last_reflection: string;
+  last_reflection_day: number;
+  last_reflection_tick: number;
+  needs_reflection: boolean;
 }
 
 export interface ConstructionProject {
@@ -253,6 +464,8 @@ export interface ConstructionProject {
   stone_have: number;
   completed: boolean;
   started_by?: string | null;
+  demolition_work: number;
+  demolition_workers: string[];
 }
 
 export interface Law {
@@ -263,6 +476,9 @@ export interface Law {
   enacted_day: number;
   enacted_by?: string | null;
   active: boolean;
+  norm: NormRule | null;
+  /** Edificio que la ley permite derribar. */
+  demolish_id: string | null;
 }
 
 export interface Proposal {
@@ -276,6 +492,8 @@ export interface Proposal {
   votes_for: string[];
   votes_against: string[];
   status: 'open' | 'passed' | 'rejected';
+  norm: NormRule | null;
+  demolish_id: string | null;
 }
 
 export interface PoliticsState {
@@ -391,6 +609,8 @@ export interface WorldState {
   global_resources: Partial<Record<ResourceType, number>>;
   market_prices?: Record<string, number>;
   politics?: PoliticsState;
+  society?: SocietyState;
+  animals?: Animal[];
   recent_events: WorldEvent[];
   daily_summaries?: DailySummary[];
   environment?: EnvironmentState;
@@ -442,6 +662,68 @@ export const ACTION_LABELS: Record<ActionType, { label: string; icon: string }> 
   vote: { label: 'Votando', icon: '🗳️' },
   propose_law: { label: 'Proponiendo ley', icon: '📜' },
   decree: { label: 'Decretando', icon: '📜' },
+  give: { label: 'Dando', icon: '🎁' },
+  ask: { label: 'Pidiendo', icon: '🙏' },
+  promise: { label: 'Prometiendo', icon: '🤞' },
+  take: { label: 'Robando', icon: '🫳' },
+  teach: { label: 'Enseñando', icon: '📖' },
+  follow: { label: 'Siguiendo', icon: '👀' },
+  refuse: { label: 'Negándose', icon: '✋' },
+  found_group: { label: 'Fundando', icon: '🚩' },
+  join_group: { label: 'Uniéndose', icon: '🚩' },
+  leave_group: { label: 'Marchándose', icon: '🚪' },
+  invent: { label: 'Inventando', icon: '💡' },
+  attack: { label: 'Peleando', icon: '⚔️' },
+  hunt: { label: 'Cazando', icon: '🏹' },
+  heal: { label: 'Curando', icon: '🩹' },
+  court: { label: 'Cortejando', icon: '💐' },
+  break_up: { label: 'Rompiendo', icon: '💔' },
+  fell_tree: { label: 'Talando', icon: '🪓' },
+  demolish: { label: 'Derribando', icon: '🧨' },
+};
+
+export const SPECIES_LABELS: Record<AnimalSpecies, string> = {
+  rabbit: 'Conejo',
+  pheasant: 'Faisán',
+  fox: 'Zorro',
+  goat: 'Cabra montesa',
+  deer: 'Ciervo',
+  boar: 'Jabalí',
+  wolf: 'Lobo',
+  bear: 'Oso',
+};
+
+export const SKILL_LABELS: Record<SkillType, string> = {
+  gathering: 'Recolectar',
+  crafting: 'Artesanía',
+  baking: 'Hornear',
+  healing: 'Remedios',
+  smithing: 'Forja',
+};
+
+export const GROUP_KIND_LABELS: Record<GroupKind, string> = {
+  guild: 'Gremio',
+  family: 'Familia',
+  faction: 'Facción',
+  business: 'Negocio',
+};
+
+export const TRIGGER_LABELS: Record<NormTrigger, string> = {
+  steal: 'robó',
+  break_promise: 'rompió una promesa',
+  refuse_help: 'negó un favor',
+  refuse_work: 'se negó a trabajar',
+  carry_weapons: 'llevaba armas',
+  help: 'ayudó',
+  assault: 'pegó a alguien',
+  vandalism: 'derribó sin permiso',
+};
+
+export const MEMORY_KIND_LABELS: Record<MemoryKind, string> = {
+  fact: '',
+  rumor: 'De oídas',
+  opinion: 'Opinión',
+  reflection: 'Reflexión',
 };
 
 export const DAY_PHASE_LABELS: Record<DayPhase, string> = {
@@ -464,8 +746,9 @@ export const EVENT_TYPE_LABELS: Record<EventType, string> = {
 
 export const DECISION_SOURCE_LABELS: Record<DecisionSource, string> = {
   ollama: 'Ollama LLM',
-  rules_demo: 'Modo Demo / Reglas',
+  rules_demo: 'Rutina por reglas',
   engine_fallback: 'Respaldo Motor',
+  plan: 'Siguiendo su plan',
 };
 
 export const WEATHER_LABELS: Record<WeatherType, string> = {

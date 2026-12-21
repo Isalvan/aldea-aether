@@ -9,6 +9,7 @@ from pathlib import Path
 
 from app.schemas import (
     ActiveAction,
+    Animal,
     DailySummary,
     EnvironmentState,
     InferenceMetrics,
@@ -16,6 +17,7 @@ from app.schemas import (
     PoliticsState,
     Relationship,
     ResourceType,
+    SocietyState,
     Villager,
     WorldClock,
     WorldEvent,
@@ -26,6 +28,13 @@ from app.schemas import (
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_MEMORY_EXTRA = {"kind", "about_id", "valence", "source_id", "origin_id"}
+
+
+def _memory_extra(mem: Memory) -> str:
+    return mem.model_dump_json(include=_MEMORY_EXTRA)
 
 
 class WorldRepository:
@@ -58,6 +67,8 @@ class WorldRepository:
                     environment_json TEXT,
                     politics_json TEXT,
                     market_prices_json TEXT,
+                    society_json TEXT,
+                    animals_json TEXT,
                     updated_at TEXT NOT NULL
                 );
 
@@ -89,7 +100,8 @@ class WorldRepository:
                     participants_json TEXT NOT NULL,
                     importance INTEGER NOT NULL,
                     description TEXT NOT NULL,
-                    is_private INTEGER NOT NULL DEFAULT 0
+                    is_private INTEGER NOT NULL DEFAULT 0,
+                    extra_json TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_memories_owner_tick
@@ -133,6 +145,16 @@ class WorldRepository:
                 conn.execute("ALTER TABLE world_meta ADD COLUMN politics_json TEXT")
             if "market_prices_json" not in cols:
                 conn.execute("ALTER TABLE world_meta ADD COLUMN market_prices_json TEXT")
+            if "society_json" not in cols:
+                conn.execute("ALTER TABLE world_meta ADD COLUMN society_json TEXT")
+            if "animals_json" not in cols:
+                conn.execute("ALTER TABLE world_meta ADD COLUMN animals_json TEXT")
+            mem_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(memories)").fetchall()
+            }
+            if "extra_json" not in mem_cols:
+                conn.execute("ALTER TABLE memories ADD COLUMN extra_json TEXT")
 
     def has_saved_world(self) -> bool:
         with self._connect() as conn:
@@ -163,9 +185,9 @@ class WorldRepository:
                 INSERT INTO world_meta (
                     world_id, name, seed, clock_json, world_map_json,
                     global_resources_json, inference_metrics_json, environment_json,
-                    politics_json, market_prices_json, updated_at
+                    politics_json, market_prices_json, society_json, animals_json, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(world_id) DO UPDATE SET
                     name = excluded.name,
                     seed = excluded.seed,
@@ -176,6 +198,8 @@ class WorldRepository:
                     environment_json = excluded.environment_json,
                     politics_json = excluded.politics_json,
                     market_prices_json = excluded.market_prices_json,
+                    society_json = excluded.society_json,
+                    animals_json = excluded.animals_json,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -189,6 +213,8 @@ class WorldRepository:
                     state.environment.model_dump_json(),
                     state.politics.model_dump_json(),
                     json.dumps(state.market_prices),
+                    state.society.model_dump_json(),
+                    json.dumps([a.model_dump() for a in state.animals]),
                     now,
                 ),
             )
@@ -245,9 +271,9 @@ class WorldRepository:
                         """
                         INSERT OR IGNORE INTO memories (
                             id, owner_id, tick, day, time_str,
-                            participants_json, importance, description, is_private
+                            participants_json, importance, description, is_private, extra_json
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             mem.id,
@@ -259,6 +285,7 @@ class WorldRepository:
                             mem.importance,
                             mem.description,
                             1 if mem.is_private else 0,
+                            _memory_extra(mem),
                         ),
                     )
 
@@ -412,9 +439,9 @@ class WorldRepository:
                     """
                     INSERT OR IGNORE INTO memories (
                         id, owner_id, tick, day, time_str,
-                        participants_json, importance, description, is_private
+                        participants_json, importance, description, is_private, extra_json
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         mem.id,
@@ -426,6 +453,7 @@ class WorldRepository:
                         mem.importance,
                         mem.description,
                         1 if mem.is_private else 0,
+                        _memory_extra(mem),
                     ),
                 )
 
@@ -553,6 +581,7 @@ class WorldRepository:
                     importance=row["importance"],
                     description=row["description"],
                     is_private=bool(row["is_private"]),
+                    **(json.loads(row["extra_json"]) if row["extra_json"] else {}),
                 )
                 memories.setdefault(mem.owner_id, []).append(mem)
 
@@ -594,15 +623,26 @@ class WorldRepository:
 
             state = WorldState(
                 world_id=meta["world_id"],
-                name=meta["name"],
+                # El nombre es fijo: las partidas antiguas traían otro
+                name="Aldea Aether",
                 seed=meta["seed"],
                 clock=clock,
                 world_map=world_map,
                 villagers=villagers,
+                # Las partidas anteriores no tenían fauna
+                animals=[
+                    Animal.model_validate(a)
+                    for a in json.loads(meta["animals_json"] or "[]")
+                ],
                 global_resources=global_resources,
                 market_prices=market_prices,
                 environment=environment,
                 politics=politics,
+                society=(
+                    SocietyState.model_validate_json(meta["society_json"])
+                    if meta["society_json"]
+                    else SocietyState()
+                ),
                 recent_events=events,
                 daily_summaries=daily_summaries,
                 inference_metrics=metrics,
