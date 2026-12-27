@@ -6,7 +6,7 @@ import re
 from typing import TYPE_CHECKING
 
 from app.schemas import ActiveAction, Relationship, Villager, WorldEvent
-from app.simulation import gossip
+from app.simulation import gossip, pressure
 from app.simulation.limits import _clamp
 
 if TYPE_CHECKING:
@@ -256,6 +256,7 @@ def check_couples(engine: SimulationEngine) -> None:
         )
         for owner in (villager, partner):
             engine._add_memory(owner.id, [villager.id, partner.id], 9, desc, origin_id=ev.id)
+            pressure.add(engine, owner, 20, "rompiste con tu pareja")
 
 
 def update_pair(

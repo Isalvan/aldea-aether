@@ -14,6 +14,7 @@ from app.simulation import (
     forestry,
     planning,
     relationships,
+    pressure,
     society,
     wildlife,
 )
@@ -464,6 +465,7 @@ def build_context(engine: SimulationEngine, villager: Villager) -> dict[str, Any
         return f"{plan.title} (ahora: {step.description})" if step else None
 
     return {
+        **pressure.context_for(engine, villager),
         "goal": plan_text(villager.current_goal),
         "improvising": plan_text(villager.side_plan),
         "opinions": [

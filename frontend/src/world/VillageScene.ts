@@ -1166,7 +1166,7 @@ export class VillageScene extends Phaser.Scene {
       : '';
     this.setCrispTextContent(vis.activityText, activityLabel);
     // Comer y dormir se ven sobre la cabeza (o el tejado) de cualquiera, no solo del elegido
-    this.setCrispTextContent(vis.badge, actionType === 'eat' ? '🍗' : actionType === 'sleep' ? 'Zzz' : '');
+    this.setCrispTextContent(vis.badge, actionType === 'eat' ? '🍗' : actionType === 'sleep' ? 'Zzz' : villager.mania ? '🌀' : '');
     // Estas acciones se hacen andando; las demás se anuncian al llegar
     vis.onTheWay = !!villager.current_action?.path?.length
       && !['walk', 'follow', 'attack', 'hunt', 'demolish'].includes(actionType ?? '');
@@ -1287,7 +1287,7 @@ export class VillageScene extends Phaser.Scene {
       if (name.visible) occupied.push(rect);
       const arrived = !v.onTheWay && Math.hypot(v.targetX - x, v.targetY - y) <= .6;
       v.activityText.setVisible(chosen && arrived && !!v.activityText.text && !v.speechContainer.visible);
-      v.badge.setScale(scale).setVisible(arrived && !!v.badge.text && !v.activityText.visible && !v.speechContainer.visible);
+      v.badge.setScale(scale).setVisible((arrived || v.badge.text === '🌀') && !!v.badge.text && !v.activityText.visible && !v.speechContainer.visible);
     }
   }
 

@@ -19,7 +19,7 @@ from app.schemas import (
     Villager,
     WorldEvent,
 )
-from app.simulation import economy, relationships
+from app.simulation import economy, pressure, relationships
 from app.simulation.limits import _clamp
 
 if TYPE_CHECKING:
@@ -293,10 +293,12 @@ def _apply_norm(
     if norm.effect in ("fine", "compensate"):
         paid = _pay(actor, norm.amount)
         fund.treasury += paid
+        pressure.add(engine, actor, 6, f"te multaron por «{law.title}»")
         if paid >= norm.amount:
             return f"pagó {coins_text(paid)} de multa por «{law.title}»"
 
     # Señalamiento, y también lo que le espera a quien no puede pagar
+    pressure.add(engine, actor, 10, f"te señalaron ante todos por «{law.title}»")
     actor.mood = round(_clamp(actor.mood - 10.0), 2)
     for witness in witnesses:
         relationships.adjust(engine, witness.id, actor.id, -6.0, -6.0)
@@ -456,6 +458,8 @@ def advance_society_for_new_day(engine: SimulationEngine) -> list[WorldEvent]:
         )
         ev.metadata = {"primitive": "break_promise", "outcome": incident.outcome}
         creditor.needs_reflection = True
+        pressure.add(engine, creditor, 20, f"{debtor.name} te falló una promesa")
+        pressure.add(engine, debtor, 10, f"no cumpliste tu palabra con {creditor.name}")
         events.append(ev)
 
     for request in society.requests:
@@ -486,6 +490,9 @@ def advance_society_for_new_day(engine: SimulationEngine) -> list[WorldEvent]:
             and day > proposal.created_day + 3
         ):
             proposal.status, proposal.closed_day = "rejected", day
+            author = engine.get_villager(proposal.author_id)
+            if author is not None:
+                pressure.add(engine, author, 8, f"nadie quiso tu propuesta «{proposal.title}»")
 
     # Conservar lo vivo y solo un historial corto de lo cerrado
     society.promises = [p for p in society.promises if p.status == "open"] + [

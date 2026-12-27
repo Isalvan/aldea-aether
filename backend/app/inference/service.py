@@ -583,8 +583,9 @@ class InferenceService:
                         elif result.payload is None:
                             on_failed(question)
                         else:
+                            extra = {k: result.payload[k] for k in ("mania", "days") if k in result.payload}
                             event = apply_answer(
-                                question, result.payload["opcion"], result.payload["motivo"]
+                                question, result.payload["opcion"], result.payload["motivo"], **extra
                             )
                             if event is not None and on_applied is not None:
                                 on_applied(event)

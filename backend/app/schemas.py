@@ -493,6 +493,14 @@ class Animal(BaseModel):
     hunters: dict[str, float] = Field(default_factory=dict)
 
 
+class Mania(BaseModel):
+    """Lo que le ha dado por hacer a quien perdió el norte. Lo inventa el modelo."""
+
+    text: str = Field(max_length=200)
+    since_day: int
+    until_day: int
+
+
 class Villager(BaseModel):
     id: str
     name: str
@@ -534,6 +542,9 @@ class Villager(BaseModel):
     last_reflection_day: int = 0
     last_reflection_tick: int = 0
     needs_reflection: bool = False
+    pressure: float = Field(default=0.0, ge=0.0, le=100.0)
+    strain: list[str] = Field(default_factory=list)
+    mania: Mania | None = None
     health: float = Field(default=100.0, ge=0.0, le=100.0)
     recovering_until_tick: int | None = None
     partner_id: str | None = None
@@ -649,7 +660,7 @@ class CivicQuestion(BaseModel):
     villager_id: str
     name: str
     tick: int
-    kind: Literal["proposal", "election", "candidacy", "norm"]
+    kind: Literal["proposal", "election", "candidacy", "norm", "strain"]
     subject: str
     target_id: str | None = None
     facts: list[str]

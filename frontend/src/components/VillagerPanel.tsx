@@ -432,6 +432,25 @@ export function VillagerPanel({
               </div>
             </div>
           ))}
+          {selected.mania && (
+            <p className="goal-reason">
+              🌀 Ha perdido el norte hasta el día {selected.mania.until_day}: {selected.mania.text}
+            </p>
+          )}
+          {!!selected.pressure && (
+            <div className="need-row">
+              <div className="need-label-row">
+                <span>Presión acumulada</span>
+                <span style={{ fontFamily: 'var(--font-mono)' }}>{Math.round(selected.pressure)}%</span>
+              </div>
+              <div className="need-track">
+                <div
+                  className="need-fill"
+                  style={{ width: `${selected.pressure}%`, backgroundColor: needColor(100 - selected.pressure) }}
+                />
+              </div>
+            </div>
+          )}
           {typeof selected.mood === 'number' && (
             <div className="need-row">
               <div className="need-label-row">

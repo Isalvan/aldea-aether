@@ -300,7 +300,12 @@ class OllamaInferenceProvider:
             "think": False,
             "format": civic_schema(question),
             # El mismo num_ctx que las demás: cambiarlo obliga a recargar el modelo
-            "options": {"num_ctx": self.num_ctx, "num_predict": 200, "temperature": 0.7},
+            "options": {
+                "num_ctx": self.num_ctx,
+                "num_predict": 260,
+                # Para la manía se quiere que se salga de lo previsible
+                "temperature": 1.0 if question.kind == "strain" else 0.7,
+            },
         }
         result = InferenceResult()
         try:

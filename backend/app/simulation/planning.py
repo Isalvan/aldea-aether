@@ -1026,6 +1026,7 @@ def build_reflection_context(engine: SimulationEngine, villager: Villager) -> di
         "backstory": villager.backstory,
         "aspirations": villager.goals,
         "mood_label": villager.mood_label,
+        "mania": villager.mania.text if villager.mania else None,
         "coins": villager.coins,
         "inventory": villager.inventory,
         "memories": [f"D{m.day}: {m.description}" for m in memories],

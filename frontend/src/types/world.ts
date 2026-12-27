@@ -448,6 +448,8 @@ export interface Villager {
   last_reflection_day: number;
   last_reflection_tick: number;
   needs_reflection: boolean;
+  pressure?: number;
+  mania?: { text: string; since_day: number; until_day: number } | null;
 }
 
 export interface ConstructionProject {

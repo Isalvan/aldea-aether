@@ -9,7 +9,7 @@ import random
 from typing import TYPE_CHECKING
 
 from app.schemas import ActiveAction, Animal, Position, Villager, WorldEvent
-from app.simulation import primitives, relationships, society, wildlife
+from app.simulation import pressure, primitives, relationships, society, wildlife
 from app.simulation.limits import _clamp
 from app.simulation.pathfinding import find_path
 
@@ -157,6 +157,7 @@ def knock_out(engine: SimulationEngine, villager: Villager, cause: str) -> None:
     villager.current_activity = RECOVERING_ACTIVITY
     villager.mood = round(_clamp(villager.mood - 12.0), 2)
     villager.needs_reflection = True
+    pressure.add(engine, villager, 25, f"caíste sin fuerzas {cause}")
 
     desc = f"{villager.name} cayó sin fuerzas {cause} y tendrá que pasar un día en casa."
     if lost:
@@ -259,6 +260,8 @@ def _start_fight(
             victim.id, [victim.id, villager.id], 9, desc,
             about_id=villager.id, valence=-3, origin_id=ev.id,
         )
+    pressure.add(engine, victim, 18, f"{villager.name} te pegó")
+    pressure.add(engine, villager, 6, f"acabaste a golpes con {victim.name}")
     relationships.adjust(engine, villager.id, victim.id, -8.0, -6.0, "Se peleó con él o ella.")
     engine._add_memory(
         villager.id, [villager.id, victim.id], 8, desc,

@@ -245,7 +245,7 @@ class AppRuntime:
                 continue  # Comer y dormir es rutina: el modelo se reserva para decidir
             elif self._ask_civic(villager, seconds_per_tick):
                 continue
-            elif planning.advance_plan(self.engine, villager) is not None:
+            elif villager.mania is None and planning.advance_plan(self.engine, villager) is not None:
                 continue  # El plan ya decía qué tocaba: no hace falta consultar al modelo
             elif villager.current_action is None and not self.inference.has_room(
                 seconds_per_tick

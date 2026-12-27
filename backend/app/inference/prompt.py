@@ -112,7 +112,29 @@ CIVIC_VOTE_PROMPT = (
 )
 
 
+CIVIC_STRAIN_PROMPT = (
+    "Eres un habitante de Aldea Aether y esto solo lo ves tú. Haz lo que de verdad haría alguien "
+    "con tu carácter y con lo que arrastras: no tienes que quedar bien ni ser razonable.\n"
+    'Responde SOLO con JSON: {"motivo": lo que sientes, en primera persona y menos de 20 palabras, '
+    '"opcion": un código de la lista, "mania": solo si eliges perder_el_norte; si no, vacío, '
+    '"dias": cuántos días te dura, de 1 a 5}. La manía es una frase en tercera persona sobre lo que '
+    "vas haciendo o diciendo estos días delante de los demás: inventada por ti, con las personas, "
+    "cosas o sitios de lo que te ha pasado, y tan rara que los vecinos la comenten. Sin poesía."
+)
+
+
 def civic_schema(question: CivicQuestion) -> dict[str, Any]:
+    if question.kind == "strain":
+        return {
+            "type": "object",
+            "properties": {
+                "motivo": {"type": "string", "maxLength": 200},
+                "opcion": {"type": "string", "enum": [o.id for o in question.options]},
+                "mania": {"type": "string", "maxLength": 180},
+                "dias": {"type": "integer", "minimum": 1, "maximum": 5},
+            },
+            "required": ["motivo", "opcion", "mania", "dias"],
+        }
     if question.kind == "proposal":
         text = {"type": "string", "maxLength": 120}
         return {
@@ -141,13 +163,16 @@ def build_civic_messages(question: CivicQuestion) -> list[dict[str, str]]:
     options = "; ".join(
         f"{_CIVIC_CODES[o.id] if vote else o.id} = {o.label}" for o in question.options
     )
+    system = CIVIC_VOTE_PROMPT if vote else CIVIC_SYSTEM_PROMPT
+    if question.kind == "strain":
+        system = CIVIC_STRAIN_PROMPT
     return [
-        {"role": "system", "content": CIVIC_VOTE_PROMPT if vote else CIVIC_SYSTEM_PROMPT},
+        {"role": "system", "content": system},
         {"role": "user", "content": "\n".join([*question.facts, question.question, f"Opciones: {options}."])},
     ]
 
 
-def parse_civic_response(raw_text: str, question: CivicQuestion) -> dict[str, str]:
+def parse_civic_response(raw_text: str, question: CivicQuestion) -> dict[str, Any]:
     try:
         data = json.loads(_extract_json_object(raw_text))
     except json.JSONDecodeError as exc:
@@ -161,7 +186,17 @@ def parse_civic_response(raw_text: str, question: CivicQuestion) -> dict[str, st
     # A veces cita el código de la opción: el espectador debe leer una frase normal
     for code, text in _CIVIC_WORDS.items():
         reason = reason.replace(code, text)
-    return {"opcion": choice, "motivo": reason[:200]}
+    answer: dict[str, Any] = {"opcion": choice, "motivo": reason[:200]}
+    if question.kind == "strain" and choice == "perder_el_norte":
+        mania = str(data.get("mania") or "").strip()
+        if not mania:
+            raise ValueError("Dice que pierde el norte sin decir qué le da por hacer.")
+        try:
+            days = int(data.get("dias") or 0)
+        except (TypeError, ValueError, OverflowError):
+            days = 0
+        answer |= {"mania": mania[:200], "days": days}
+    return answer
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -176,6 +211,11 @@ def _fmt_inventory(inv: dict[str, Any]) -> str:
 def _fmt_social(social: dict[str, Any]) -> str:
     """Metas, opiniones, compromisos y normas, solo si existen."""
     parts: list[str] = []
+    if social.get("my_mania"):
+        parts.append(
+            f"HAS PERDIDO EL NORTE: {social['my_mania']} Habla y actúa desde ahí, sin disimular."
+        )
+    parts += social.get("odd") or []
     if social.get("improvising"):
         parts.append(f"idea en marcha={social['improvising']}")
     if social.get("goal"):
@@ -565,6 +605,8 @@ def build_reflection_messages(ctx: dict[str, Any]) -> list[dict[str, str]]:
         f"Metas pasadas: {'; '.join(ctx['past_goals']) or 'ninguna'}. Meta provisional: {ctx['goal'] or 'ninguna'}.",
         "Devuelve solo el JSON.",
     ]
+    if ctx.get("mania"):
+        lines.insert(-1, f"HAS PERDIDO EL NORTE: {ctx['mania']} Tu reflexión y tu meta salen de ahí.")
     return [
         {"role": "system", "content": REFLECTION_SYSTEM_PROMPT},
         {"role": "user", "content": "\n".join(lines)},

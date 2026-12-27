@@ -64,6 +64,7 @@ from app.simulation import (
     planning,
     politics,
     forestry,
+    pressure,
     primitives,
     relationships,
     society,
@@ -1466,6 +1467,7 @@ class SimulationEngine:
                 metadata={"closed_day": prev_day, "new_day": self.state.clock.day},
             )
             self._advance_environment_for_new_day()
+            pressure.new_day(self)
             politics.advance_politics_for_new_day(self)
             society.advance_society_for_new_day(self)
             self.save()
@@ -1486,6 +1488,7 @@ class SimulationEngine:
         # 2. Evolución de necesidades, ánimo/rasgos y progreso de acciones activas
         for villager in self.state.villagers:
             self._evolve_needs(villager)
+            pressure.body_tick(self, villager)
             combat.advance_health(self, villager)
             self._update_mood_and_traits(villager)
             act = villager.current_action

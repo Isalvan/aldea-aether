@@ -17,7 +17,7 @@ from app.schemas import (
     WorldEvent,
 )
 from app.simulation.world_map import find_buildable_plot
-from app.simulation import construction, forestry, society
+from app.simulation import construction, forestry, pressure, society
 from app.simulation.limits import _clamp
 
 if TYPE_CHECKING:
@@ -71,6 +71,9 @@ def complete_political_action(
             villager.current_activity = "Votó en el tablón"
             if len(prop.votes_against) >= needed:
                 prop.status, prop.closed_day = "rejected", day
+                author = engine.get_villager(prop.author_id)
+                if author is not None:
+                    pressure.add(engine, author, 8, f"el pueblo tumbó tu propuesta «{prop.title}»")
                 desc = f"La propuesta «{prop.title}» fue rechazada en el tablón."
             elif len(prop.votes_for) >= needed:
                 prop.status = "passed"
@@ -206,6 +209,10 @@ def close_election(engine: SimulationEngine) -> WorldEvent:
     tally = Counter(pol.votes.values())
     winner_id, winner_votes = tally.most_common(1)[0]
     winner = engine.get_villager(winner_id)
+    for loser_id in pol.candidates:
+        loser = engine.get_villager(loser_id)
+        if loser is not None and loser_id != winner_id:
+            pressure.add(engine, loser, 15, "perdiste las elecciones")
     pol.mayor_id = winner_id
     pol.mayor_name = winner.name if winner else winner_id
     pol.regime = "democracy"

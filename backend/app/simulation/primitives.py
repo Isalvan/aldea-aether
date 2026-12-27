@@ -21,7 +21,7 @@ from app.schemas import (
     Villager,
     WorldEvent,
 )
-from app.simulation import relationships, society
+from app.simulation import pressure, relationships, society
 from app.simulation.limits import _clamp
 from app.simulation.pathfinding import building_tiles, find_path
 
@@ -469,6 +469,7 @@ def _take(
             witness.id, [witness.id, villager.id, target.id], 9 if is_victim else 7, desc,
             about_id=villager.id, valence=-3, origin_id=ev.id,
         )
+    pressure.add(engine, target, 16, "te robaron")
     if target not in witnesses:
         engine._add_memory(
             target.id, [target.id], 7,
@@ -569,6 +570,7 @@ def _refuse(
     request.status = "refused"
     relationships.adjust(engine, asker.id, villager.id, -5.0, -4.0, "Le negó un favor.")
     villager.current_activity = f"Dijo que no a {asker.name}"
+    pressure.add(engine, asker, 10, f"{villager.name} te negó lo que le pedías")
     desc = f"{villager.name} dijo que no a lo que le pedía {asker.name}."
     ev = _done(engine, villager, act, desc)
     engine._add_memory(
@@ -705,6 +707,7 @@ def _court(
         return ev
     villager.mood = round(_clamp(villager.mood - 6.0), 2)
     villager.current_activity = "Con el corazón un poco encogido"
+    pressure.add(engine, villager, 18, f"te declaraste a {target.name} y te dijo que no")
     desc = f"{villager.name} se declaró a {target.name}, que le dijo con cariño que no."
     ev = _done(engine, villager, act, desc, accepted=False)
     engine._add_memory(

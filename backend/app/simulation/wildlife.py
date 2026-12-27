@@ -9,7 +9,7 @@ import re
 from typing import TYPE_CHECKING, NamedTuple
 
 from app.schemas import Animal, AnimalSpecies, LLMDecision, Position, Villager
-from app.simulation import combat, relationships
+from app.simulation import combat, pressure, relationships
 from app.simulation.memory_search import _plain
 from app.simulation.pathfinding import building_tiles, find_path
 from app.simulation.world_map import (
@@ -255,6 +255,7 @@ def _bite(engine: SimulationEngine, animal: Animal, victim: Villager) -> None:
             metadata={"animal": animal.species, "animal_event": "attack", "animal_id": animal.id},
         )
         engine._add_memory(victim.id, [victim.id], 8, desc, origin_id=ev.id)
+        pressure.add(engine, victim, 15, f"te atacó un {info.name}")
     amount = info.damage * engine._combat_rng.uniform(0.75, 1.15)
     if not combat.hurt(engine, victim, amount, f"ante un {info.name}"):
         react(engine, victim, animal)

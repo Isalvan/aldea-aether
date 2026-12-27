@@ -18,7 +18,7 @@ from app.schemas import (
     Villager,
     WorldEvent,
 )
-from app.simulation import autonomy, combat, economy, planning, society
+from app.simulation import autonomy, combat, economy, planning, pressure, society
 
 if TYPE_CHECKING:
     from app.simulation.engine import SimulationEngine
@@ -129,6 +129,22 @@ def next_question(
         return None
     pol = engine.state.politics
     names = {v.id: v.name for v in engine.state.villagers}
+
+    if (
+        villager.mania is None
+        and villager.pressure >= pressure.LOADED
+        and _may_ask(engine, villager, "strain", desk)
+    ):
+        causes = "; ".join(villager.strain) or "todo un poco"
+        return _question(
+            engine, villager, "strain", "strain",
+            f"Llevas una temporada muy cargada ({causes}). Nadie te obliga a nada. "
+            "¿Qué haces, siendo como eres?",
+            [("aguantarme", "tragártelo y seguir como si nada"),
+             ("desahogarme", "soltarlo: decir en voz alta lo que llevas dentro"),
+             ("perder_el_norte", "dejar de contenerte: te da por algo raro durante unos días")],
+            causes, [],
+        )
 
     if pol.election_active and villager.id not in pol.candidates and _may_ask(engine, villager, "candidacy", desk):
         running = ", ".join(names.get(c, c) for c in pol.candidates) or "nadie todavía"
@@ -255,7 +271,12 @@ def _facts(
 
 
 def apply_answer(
-    engine: SimulationEngine, question: CivicQuestion, choice: str, reason: str
+    engine: SimulationEngine,
+    question: CivicQuestion,
+    choice: str,
+    reason: str,
+    mania: str = "",
+    days: int = 0,
 ) -> WorldEvent | None:
     """Comprueba que lo preguntado sigue en pie y lo lleva al mundo por el camino normal."""
     engine.mark_pending_decision(question.villager_id, False)
@@ -271,6 +292,17 @@ def apply_answer(
     proposal: Proposal | None = None
     decision: LLMDecision | None = None
 
+    if question.kind == "strain":
+        if villager.mania is not None:
+            return None
+        villager.decision_source = "ollama"
+        villager.last_decision_tick = engine.state.clock.tick
+        villager.last_intention = reason or villager.last_intention
+        engine._add_memory(
+            villager.id, [villager.id], 4, f"Iba muy cargado y decidí {choice.replace('_', ' ')}. {reason}".strip(),
+            is_private=True, origin_id=f"civic:{question.subject}",
+        )
+        return pressure.resolve(engine, villager, choice, reason, mania, days)
     if question.kind == "proposal":
         proposal = next(
             (p for p in autonomy.votable_proposals(engine, villager) if p.id == question.target_id), None
