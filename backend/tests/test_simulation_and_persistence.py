@@ -10,7 +10,7 @@ from app.config import Settings
 from app.persistence.repository import WorldRepository
 from app.schemas import LLMDecision, Position, WorldClock
 from app.simulation.clock import advance_clock, compute_day_phase
-from app.simulation.engine import SimulationEngine
+from app.simulation.engine import ACTION_DURATIONS, SimulationEngine
 
 
 def _make_engine(tmp_path: Path, seed: int = 42) -> tuple[SimulationEngine, WorldRepository]:
@@ -170,7 +170,7 @@ def test_resource_conservation_gather_eat_work_and_trade(tmp_path: Path) -> None
         source="ollama",
         requested_tick=engine.state.clock.tick,
     )
-    for _ in range(3):
+    for _ in range(ACTION_DURATIONS["eat"]):
         engine.step(auto_decide_with_rules=False)
     assert v1.inventory["food"] == 2
     assert v1.needs.hunger > 70.0

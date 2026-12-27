@@ -176,6 +176,7 @@ Registrar las conversaciones y las consecuencias de las acciones como sucesos de
 - Los animales no pisan edificios ni obras, ni la casilla de alrededor (`wildlife.off_limits`): su dibujo es más ancho que su casilla y parecían estar dentro.
 - Juntar en `main` publica en aldea.aetherhub.es (job `desplegar`). El paquete solo lleva `backend/` y `web/`: `compose.yml` y `recibir.sh` se actualizan a mano con `publicar.sh`, porque con ellos la clave de GitHub mandaría en todo el VPS.
 - Despliegue público (`deploy/vps`): el mundo corre en el VPS y el PC presta Ollama por un túnel SSH hacia un socket Unix (`OLLAMA_SOCKET`) que solo lee el backend. Caddy publica una lista cerrada de rutas de lectura; una ruta pública nueva hay que añadirla a `aldea.caddy`, y nunca una de administración. `HISTORY_DAYS` limita la historia porque a 0,5 s por paso son unos 600 días de aldea por día real.
+- Comer dura 8 pasos y se duerme hasta recuperar energía, para que se vea en pantalla. El servidor atiende 3 consultas a la vez (`OLLAMA_MAX_CONCURRENT=3` en `aldea.env` y `OLLAMA_NUM_PARALLEL=3` en el PC): 12 consultas pasaron de 21,4 s a 11,7 s en una RX 9070.
 - El modo demo ejercita todo lo anterior sin GPU, pero no revela problemas de cola o repetición: probar también con el modelo real.
 
 ## 8. Experiencia web
