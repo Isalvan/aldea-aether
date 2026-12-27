@@ -66,6 +66,8 @@ interface VillagerVisual extends Mover {
   selectRing: Phaser.GameObjects.Image;
   nameText: Phaser.GameObjects.Text;
   activityText: Phaser.GameObjects.Text;
+  badge: Phaser.GameObjects.Text;
+  onTheWay: boolean;
   speechContainer: Phaser.GameObjects.Container;
   speechBg: Phaser.GameObjects.Graphics;
   speechText: Phaser.GameObjects.Text;
@@ -1068,6 +1070,15 @@ export class VillageScene extends Phaser.Scene {
         strokeThickness: 4,
       }).setOrigin(0.5, 0);
 
+      const badge = this.createCrispText(0, -36, '', {
+        fontFamily: 'ui-monospace, monospace',
+        fontSize: '15px',
+        fontStyle: 'bold',
+        color: '#2c3e50',
+        backgroundColor: '#fffdf7',
+        padding: { x: 4, y: 2 },
+      }).setOrigin(0.5, 0.5).setVisible(false);
+
       const activityText = this.createCrispText(0, -34, '', {
         fontFamily: '"Nunito Sans Variable", "Segoe UI", sans-serif',
         fontSize: '10px',
@@ -1095,7 +1106,7 @@ export class VillageScene extends Phaser.Scene {
         .setDepth(350);
 
       container.add([selectRing, sprite, weapon]);
-      overlay.add([healthBar, nameText, activityText, speechContainer]);
+      overlay.add([healthBar, nameText, badge, activityText, speechContainer]);
 
       vis = {
         container,
@@ -1111,6 +1122,8 @@ export class VillageScene extends Phaser.Scene {
         selectRing,
         nameText,
         activityText,
+        badge,
+        onTheWay: false,
         speechContainer,
         speechBg,
         speechText,
@@ -1152,6 +1165,11 @@ export class VillageScene extends Phaser.Scene {
       ? ACTION_LABELS[actionType]?.label ?? ''
       : '';
     this.setCrispTextContent(vis.activityText, activityLabel);
+    // Comer y dormir se ven sobre la cabeza (o el tejado) de cualquiera, no solo del elegido
+    this.setCrispTextContent(vis.badge, actionType === 'eat' ? '🍗' : actionType === 'sleep' ? 'Zzz' : '');
+    // Estas acciones se hacen andando; las demás se anuncian al llegar
+    vis.onTheWay = !!villager.current_action?.path?.length
+      && !['walk', 'follow', 'attack', 'hunt', 'demolish'].includes(actionType ?? '');
 
     // Speech bubble registration (visibility is curated in update() to prevent overlap)
     const speech = (villager.current_action?.speech || villager.last_speech || '').trim();
@@ -1267,7 +1285,9 @@ export class VillageScene extends Phaser.Scene {
       const clash = occupied.some(other => Phaser.Geom.Intersects.RectangleToRectangle(rect, other));
       name.setVisible(chosen || (zoom >= .68 && !clash));
       if (name.visible) occupied.push(rect);
-      v.activityText.setVisible(chosen && !!v.activityText.text && !v.speechContainer.visible);
+      const arrived = !v.onTheWay && Math.hypot(v.targetX - x, v.targetY - y) <= .6;
+      v.activityText.setVisible(chosen && arrived && !!v.activityText.text && !v.speechContainer.visible);
+      v.badge.setScale(scale).setVisible(arrived && !!v.badge.text && !v.activityText.visible && !v.speechContainer.visible);
     }
   }
 

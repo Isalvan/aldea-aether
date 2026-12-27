@@ -108,8 +108,13 @@ _WEATHER_TEMP_OFFSET: dict[WeatherType, int] = {
     "heatwave": 8,
 }
 
+# Se sigue en la cama hasta tener esta energía; al despertar suma otros 25
+SLEEP_UNTIL_ENERGY = 75.0
+SLEEP_ENERGY_PER_TICK = 2.5
+
+
 ACTION_DURATIONS: dict[str, int] = {
-    "eat": 2,
+    "eat": 8,
     "sleep": 6,
     "work": 4,
     "gather": 3,
@@ -1566,7 +1571,7 @@ class SimulationEngine:
             and self._is_at_own_home(villager)
         ):
             hunger_delta = -0.25
-            energy_delta = +6.5
+            energy_delta = SLEEP_ENERGY_PER_TICK
         elif action == "talk":
             social_delta = +2.0
 
@@ -1751,6 +1756,13 @@ class SimulationEngine:
         # Ya está en el lugar: descontar ticks de ejecución
         act.remaining_ticks = max(0, act.remaining_ticks - 1)
         if act.remaining_ticks > 0:
+            return None
+        # El hambre urgente sí levanta de la cama
+        if (
+            act.action == "sleep"
+            and villager.needs.energy < SLEEP_UNTIL_ENERGY
+            and villager.needs.hunger >= 25
+        ):
             return None
 
         # Completar acción y aplicar consecuencias

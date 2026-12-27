@@ -165,7 +165,8 @@ class InferenceService:
             if not task.done()
         )
         window = self.max_stale_ticks * seconds_per_tick * 0.8
-        return queued == 0 or queued + decision <= window
+        slots = max(1, self.settings.ollama_max_concurrent)
+        return queued == 0 or queued / slots + decision <= window
 
     def has_pending(self, villager_id: str) -> bool:
         task = self._tasks.get(villager_id)
